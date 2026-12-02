@@ -10,13 +10,20 @@ dist/
 wheels/
 *.egg-info
 
-# Virtual environments
+# Virtual environments & env files
 .venv
+.env
+.env.local
 .env.example
 .idea
+.vscode/
+.pytest_cache/
+Thumbs.db
+~$*.docx
 
 # Local MCP config (contains user-specific paths)
 mcp-config.json
+mcp_config.json
 
 # MCP Registry tokens (secrets)
 .mcpregistry_*

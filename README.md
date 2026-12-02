@@ -6,7 +6,7 @@
 
 **The only MCP server that edits Word documents while they're open**
 
-`Live editing` &middot; `Tracked changes` &middot; `Per-action undo` &middot; `120 tools` &middot; `Cross-platform`
+`Live editing` &middot; `Tracked changes` &middot; `Per-action undo` &middot; `127 tools` &middot; `Cross-platform`
 
 [![PyPI](https://img.shields.io/pypi/v/word-mcp-live?color=blue)](https://pypi.org/project/word-mcp-live/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
@@ -419,13 +419,13 @@ The comment appears in Word's Review panel, anchored to the specified text.
 
 ## Tool Reference
 
-**120 tools** across two modes — see the [complete tool reference](TOOLS.md) for details.
+**127 tools** across two modes — see the [complete tool reference](TOOLS.md) for details.
 
 | Category | Count |
 |----------|-------|
 | Cross-platform (python-docx) | 75 |
-| Windows Live (COM automation) | 45 (44 `word_live_*` + `word_screen_capture`) |
-| macOS Live (JXA automation) | 32 (of the 45 live tools) |
+| Windows Live (COM automation) | 52 (51 `word_live_*` + `word_screen_capture`) |
+| macOS Live (JXA automation) | 32 (of the 52 live tools) |
 
 ## Requirements
 
