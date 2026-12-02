@@ -7,6 +7,7 @@ management for files that are open (and locked) in Word.
 
 import json
 import sys
+from typing import Optional
 
 from word_document_server.core.word_com import describe_error
 
@@ -27,6 +28,9 @@ async def word_live_set_page_layout(
     margin_bottom_inches: float = None,
     margin_left_inches: float = None,
     margin_right_inches: float = None,
+    columns: Optional[int] = None,
+    column_spacing_inches: Optional[float] = None,
+    line_between_columns: Optional[bool] = None,
 ) -> str:
     """Set page layout for a section in an open Word document.
 
@@ -40,6 +44,9 @@ async def word_live_set_page_layout(
         margin_bottom_inches: Bottom margin in inches.
         margin_left_inches: Left margin in inches.
         margin_right_inches: Right margin in inches.
+        columns: Number of text columns for the section (minimum 1, e.g., 2 for IEEE).
+        column_spacing_inches: Space between columns in inches (defaults to 0.25in when columns=2).
+        line_between_columns: Show vertical divider line between columns (True/False).
 
     Returns:
         JSON with result info.
@@ -59,6 +66,9 @@ async def word_live_set_page_layout(
 
     if sys.platform != "win32":
         return json.dumps({"error": "Live layout tools are only available on Windows"})
+
+    if columns is not None and columns < 1:
+        return json.dumps({"error": "columns must be at least 1"})
 
     try:
         from word_document_server.core.word_com import get_word_app, find_document, undo_record
@@ -102,6 +112,19 @@ async def word_live_set_page_layout(
             if margin_right_inches is not None:
                 ps.RightMargin = margin_right_inches * _PTS_PER_INCH
                 changes.append(f"margin_right={margin_right_inches}in")
+
+            if columns is not None:
+                ps.TextColumns.SetCount(columns)
+                changes.append(f"columns={columns}")
+            if column_spacing_inches is not None:
+                ps.TextColumns.Spacing = column_spacing_inches * _PTS_PER_INCH
+                changes.append(f"column_spacing={column_spacing_inches}in")
+            elif columns == 2:
+                ps.TextColumns.Spacing = 0.25 * _PTS_PER_INCH
+                changes.append("column_spacing=0.25in")
+            if line_between_columns is not None:
+                ps.TextColumns.LineBetween = bool(line_between_columns)
+                changes.append(f"line_between_columns={bool(line_between_columns)}")
 
         return json.dumps({
             "success": True,

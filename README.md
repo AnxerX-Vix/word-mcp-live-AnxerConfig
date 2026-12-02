@@ -85,6 +85,7 @@ This fork extends the Windows COM live editing suite for academic writing (Indon
 - **>255-Character Find & Replace Across All Stories (`word_live_replace_text`):** Bypasses Word COM's 255-character `Find.Execute` limit using safe `Range.Text` chunking and searches across all `doc.StoryRanges` (body, headers, footers, footnotes, and textboxes).
 - **Live Image Management (`word_live_manage_images`):** List inline and floating pictures with dimensions (`cm` and `pt`), surrounding paragraph text, and caption status (`has_caption`), or resize (`width_cm`/`height_cm`, `lock_aspect_ratio`) and delete by index.
 - **Live Footnotes & Hyperlinks (`word_live_manage_footnotes`, `word_live_manage_hyperlinks`):** List, add, update, and delete footnotes (with explicit `fn.Range.Text` chunked writing and `reference_paragraph` context) and external/internal hyperlinks (`address` and `sub_address`).
+- **Multi-Column Section Layout (`word_live_set_page_layout`):** Configure per-section column count (`columns`), column gap (`column_spacing_inches`, defaulting to `0.25` in for 2-column IEEE formatting), and column divider lines (`line_between_columns`).
 
 ### Local Fork `mcp_config.json` Example
 

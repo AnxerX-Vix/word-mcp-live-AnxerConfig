@@ -2050,13 +2050,38 @@ def register_tools():
         margin_bottom_inches: float = None,
         margin_left_inches: float = None,
         margin_right_inches: float = None,
+        columns: Optional[int] = None,
+        column_spacing_inches: Optional[float] = None,
+        line_between_columns: Optional[bool] = None,
     ):
-        """[Requires Word open — Windows or macOS] Set page layout (orientation, size, margins) for a section in a Word document open in Word. Requires Word running."""
+        """[Requires Word open — Windows or macOS] Set page layout for a section in an open Word document.
+
+        Configures page orientation, size, margins, and (on Windows) multi-column layout such as
+        two-column IEEE paper formatting per section inside a single undoable Word record.
+
+        Args:
+            filename: Document name or path (None = active document).
+            section_index: 1-based section index to configure (default 1).
+            orientation: Page orientation: "portrait" or "landscape".
+            page_width_inches: Page width in inches.
+            page_height_inches: Page height in inches.
+            margin_top_inches: Top margin in inches.
+            margin_bottom_inches: Bottom margin in inches.
+            margin_left_inches: Left margin in inches.
+            margin_right_inches: Right margin in inches.
+            columns: Number of text columns for the section (Windows only, minimum 1; e.g., 2 for two-column layout).
+            column_spacing_inches: Gap between columns in inches (Windows only; defaults to 0.25 inches when columns=2).
+            line_between_columns: Draw a vertical divider line between columns (Windows only, True/False).
+
+        Returns:
+            JSON string with the updated section index and applied layout changes.
+        """
         return live_layout_tools.word_live_set_page_layout(
             filename, section_index, orientation,
             page_width_inches, page_height_inches,
             margin_top_inches, margin_bottom_inches,
             margin_left_inches, margin_right_inches,
+            columns, column_spacing_inches, line_between_columns,
         )
 
     @mcp.tool(

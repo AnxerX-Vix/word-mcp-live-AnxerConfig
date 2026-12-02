@@ -528,6 +528,43 @@ class TestLiveAcademicTools(unittest.TestCase):
         self.assertTrue(r_del["success"])
         hl1.Delete.assert_called_once()
 
+    def test_set_page_layout_multicolumn_per_section(self):
+        from word_document_server.tools import live_layout_tools
+
+        app, doc = self._mock_com()
+        ps1 = MagicMock()
+        ps1.TextColumns = SimpleNamespace(SetCount=MagicMock(), Spacing=0.0, LineBetween=False)
+        ps2 = MagicMock()
+        ps2.TextColumns = SimpleNamespace(SetCount=MagicMock(), Spacing=0.0, LineBetween=False)
+        sections = [SimpleNamespace(PageSetup=ps1), SimpleNamespace(PageSetup=ps2)]
+
+        sec_col = MagicMock()
+        type(sec_col).Count = property(lambda self: len(sections))
+        sec_col.side_effect = lambda idx: sections[idx - 1]
+        doc.Sections = sec_col
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_ieee = json.loads(asyncio.run(live_layout_tools.word_live_set_page_layout(
+                section_index=2, columns=2, line_between_columns=True,
+            )))
+            r_custom = json.loads(asyncio.run(live_layout_tools.word_live_set_page_layout(
+                section_index=1, columns=3, column_spacing_inches=0.3, line_between_columns=False,
+            )))
+            r_bad = json.loads(asyncio.run(live_layout_tools.word_live_set_page_layout(columns=0)))
+
+        self.assertTrue(r_ieee.get("success"), r_ieee)
+        self.assertEqual(r_ieee["section"], 2)
+        ps2.TextColumns.SetCount.assert_called_once_with(2)
+        self.assertAlmostEqual(ps2.TextColumns.Spacing, 0.25 * 72.0, places=2)
+        self.assertTrue(ps2.TextColumns.LineBetween)
+        self.assertTrue(r_custom.get("success"), r_custom)
+        ps1.TextColumns.SetCount.assert_called_once_with(3)
+        self.assertAlmostEqual(ps1.TextColumns.Spacing, 0.3 * 72.0, places=2)
+        self.assertFalse(ps1.TextColumns.LineBetween)
+        self.assertIn("error", r_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

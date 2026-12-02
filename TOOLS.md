@@ -243,7 +243,7 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 
 | Tool | Description |
 |------|-------------|
-| `word_live_set_page_layout` | Set orientation, size, and margins |
+| `word_live_set_page_layout` | Set orientation, size, margins, and multi-column layout (`columns`, `column_spacing_inches`, `line_between_columns`) per section |
 | `word_live_add_header_footer` | Add header/footer text |
 | `word_live_add_page_numbers` | Add page numbers |
 | `word_live_add_section_break` | Add section break |
