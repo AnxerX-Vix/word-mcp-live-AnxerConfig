@@ -1,7 +1,13 @@
 import asyncio
+import tempfile
+import unittest
 from pathlib import Path
 
-import pytest
+try:
+    import pytest
+except ImportError:
+    pytest = None
+
 from docx import Document
 
 # Target for testing: convert_to_pdf (async function)
@@ -75,6 +81,13 @@ def test_convert_to_pdf_with_temp_docx(tmp_path: Path):
 
     assert found.exists(), f"Generated PDF not found: {found}, function output: {result_msg}"
     assert found.stat().st_size > 0, f"The generated PDF file is empty: {found}"
+
+
+@unittest.skipIf(pytest is None, "pytest is not installed")
+class TestConvertToPdf(unittest.TestCase):
+    def test_convert_to_pdf(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            test_convert_to_pdf_with_temp_docx(Path(tmp_dir))
 
 
 if __name__ == "__main__":

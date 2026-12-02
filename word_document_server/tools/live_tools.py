@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+from typing import Optional
 
 from word_document_server.defaults import DEFAULT_AUTHOR
 from word_document_server.core.word_com import describe_error, set_author, restore_author
@@ -21,6 +22,18 @@ WD_STORY = 6
 # Word COM InsertBefore/InsertAfter limit (~32K chars).
 # We use 30000 as safe margin below 2^15-1 = 32767.
 _INSERT_CHUNK_SIZE = 30000
+
+
+def _set_range_text_chunked(rng, value: str) -> None:
+    """Assign text to a Word Range, chunking past _INSERT_CHUNK_SIZE."""
+    if len(value) <= _INSERT_CHUNK_SIZE:
+        rng.Text = value
+        return
+    rng.Text = value[:_INSERT_CHUNK_SIZE]
+    rng.Collapse(0)
+    for i in range(_INSERT_CHUNK_SIZE, len(value), _INSERT_CHUNK_SIZE):
+        rng.InsertAfter(value[i:i + _INSERT_CHUNK_SIZE])
+        rng.Collapse(0)
 
 
 async def word_live_insert_text(
@@ -924,16 +937,20 @@ async def word_live_replace_text(
     replace_all: bool = True,
     track_changes: bool = False,
 ) -> str:
-    """[Requires Word open — Windows or macOS] Find and replace text in an open Word document.
+    """[Requires Word open — Windows or macOS] Find and replace text across an open Word document.
 
-    Uses Word's native Find & Replace, which works across tracked change boundaries
-    (unlike manual delete+insert). Supports Word special characters when use_wildcards=True:
-    ^m (manual page break), ^t (tab), ^p (paragraph mark), ^s (non-breaking space), and Word wildcard syntax.
+    On Windows, searches and replaces across all document story ranges (doc.StoryRanges
+    including NextStoryRange and ShapeRange text frames in headers, footers, footnotes,
+    and textboxes) as well as the main body. When find_text or replace_text exceeds 250
+    characters, automatically bypasses Word COM's 255-character Find & Replace limit using
+    Range.Text assignment and chunking without raising 'String parameter too long'.
+    Supports Word special characters when use_wildcards=True: ^m (manual page break),
+    ^t (tab), ^p (paragraph mark), ^s (non-breaking space), and Word wildcard syntax.
 
     Args:
         filename: Document name or path (None = active document).
-        find_text: Text to find. With use_wildcards=True, supports ^m, ^t, ^p, ^s and Word wildcards.
-        replace_text: Replacement text. Use "" to delete matches.
+        find_text: Text to find (no 255-char limit on Windows). With use_wildcards=True, supports ^m, ^t, ^p, ^s and Word wildcards.
+        replace_text: Replacement text (no 255-char limit on Windows). Use "" to delete matches.
         match_case: Case-sensitive search.
         match_whole_word: Match whole words only (ignored when use_wildcards=True).
         use_wildcards: Enable Word wildcards and special characters.
@@ -963,17 +980,6 @@ async def word_live_replace_text(
     if not find_text:
         return json.dumps({"error": "find_text is required"})
 
-    if len(find_text) > 255:
-        return json.dumps({
-            "error": f"find_text is {len(find_text)} chars (Word limit: 255). "
-            "Break into smaller find/replace pairs."
-        })
-    if len(replace_text) > 255:
-        return json.dumps({
-            "error": f"replace_text is {len(replace_text)} chars (Word limit: 255). "
-            "Break into smaller find/replace pairs."
-        })
-
     if replace_all and track_changes:
         return json.dumps({
             "error": "replace_all=True with track_changes=True causes an infinite loop "
@@ -986,6 +992,81 @@ async def word_live_replace_text(
 
         app = get_word_app()
         doc = find_document(app, filename)
+
+        # Convert Word special characters to actual characters for rng.Text assignment
+        processed = replace_text.replace("^p", "\r").replace("^t", "\t").replace("^m", "\x0c").replace("^s", "\u00a0")
+        long_find = find_text.replace("^p", "\r").replace("^t", "\t").replace("^m", "\x0c").replace("^s", "\u00a0") if not use_wildcards else find_text
+
+        def _replace_in_range(story_rng, remaining: int) -> int:
+            if remaining <= 0:
+                return 0
+            replaced = 0
+            if len(find_text) <= 250:
+                rng = story_rng.Duplicate
+                rng.Find.ClearFormatting()
+                while replaced < remaining:
+                    found = rng.Find.Execute(
+                        FindText=find_text,
+                        MatchCase=match_case,
+                        MatchWholeWord=match_whole_word if not use_wildcards else False,
+                        MatchWildcards=use_wildcards,
+                        Forward=True,
+                        Wrap=0,  # wdFindStop
+                    )
+                    if not found:
+                        break
+                    if rng.Start == rng.End:
+                        rng.Start = rng.Start + 1
+                        rng.End = story_rng.End
+                        continue
+                    _set_range_text_chunked(rng, processed)
+                    replaced += 1
+                    if not replace_all:
+                        break
+                    rng.Collapse(0)  # wdCollapseEnd — move past replacement
+                return replaced
+
+            # Long find_text (>250 chars): bypass Word's 255-char Find.Execute limit
+            story_text = getattr(story_rng, "Text", None)
+            if not isinstance(story_text, str) or not story_text:
+                return 0
+            flags = 0 if match_case else re.IGNORECASE
+            pat = re.escape(long_find)
+            if match_whole_word and not use_wildcards:
+                pat = rf"\b{pat}\b"
+            matches = list(re.finditer(pat, story_text, flags))
+            if not matches:
+                return 0
+            if not replace_all:
+                matches = matches[:1]
+            elif len(matches) > remaining:
+                matches = matches[:remaining]
+
+            base_start = story_rng.Start
+            for m in reversed(matches):
+                target = story_rng.Duplicate
+                target.SetRange(base_start + m.start(), base_start + m.end())
+                cand_text = target.Text
+                if isinstance(cand_text, str):
+                    matched_ok = (cand_text == long_find) if match_case else (cand_text.lower() == long_find.lower())
+                    if not matched_ok:
+                        # Offset shifted by hidden field/object chars: jump via 200-char prefix
+                        probe = story_rng.Duplicate
+                        probe.Find.ClearFormatting()
+                        if not probe.Find.Execute(
+                            FindText=find_text[:200],
+                            MatchCase=match_case,
+                            MatchWholeWord=False,
+                            MatchWildcards=False,
+                            Forward=True,
+                            Wrap=0,
+                        ):
+                            continue
+                        target = story_rng.Duplicate
+                        target.SetRange(probe.Start, min(story_rng.End, probe.Start + len(long_find)))
+                _set_range_text_chunked(target, processed)
+                replaced += 1
+            return replaced
 
         with undo_record(app, "MCP: Replace Text", doc):
             prev_tracking = doc.TrackRevisions
@@ -1002,35 +1083,56 @@ async def word_live_replace_text(
             try:
                 count = 0
                 MAX_REPLACEMENTS = 50_000  # safety ceiling
-                rng = doc.Content.Duplicate
-                rng.Find.ClearFormatting()
+                seen_shapes = set()
+                has_main_story = False
 
-                while True:
-                    found = rng.Find.Execute(
-                        FindText=find_text,
-                        MatchCase=match_case,
-                        MatchWholeWord=match_whole_word if not use_wildcards else False,
-                        MatchWildcards=use_wildcards,
-                        Forward=True,
-                        Wrap=0,  # wdFindStop
-                    )
-                    if not found:
+                try:
+                    stories = list(doc.StoryRanges)
+                except Exception:
+                    stories = []
+
+                for story in stories:
+                    curr = story
+                    while curr is not None and count < MAX_REPLACEMENTS:
+                        if getattr(curr, "StoryType", None) == 1:
+                            has_main_story = True
+                        limit = 1 if not replace_all else (MAX_REPLACEMENTS - count)
+                        count += _replace_in_range(curr, limit)
+                        if not replace_all and count >= 1:
+                            break
+                        try:
+                            if curr.ShapeRange.Count > 0:
+                                for shp in curr.ShapeRange:
+                                    seen_shapes.add(getattr(shp, "ID", None) or id(shp))
+                                    if shp.TextFrame.HasText:
+                                        limit = 1 if not replace_all else (MAX_REPLACEMENTS - count)
+                                        count += _replace_in_range(shp.TextFrame.TextRange, limit)
+                                        if not replace_all and count >= 1:
+                                            break
+                        except Exception:
+                            pass
+                        if not replace_all and count >= 1:
+                            break
+                        curr = curr.NextStoryRange
+                    if not replace_all and count >= 1:
                         break
-                    # Guard: zero-length match → skip forward 1 char to avoid infinite loop
-                    if rng.Start == rng.End:
-                        rng.Start = rng.Start + 1
-                        rng.End = doc.Content.End
-                        continue
-                    # Convert Word special characters to actual characters for rng.Text assignment
-                    # (rng.Text doesn't interpret ^p/^t/^m like Find.Execute Replace does)
-                    processed = replace_text.replace("^p", "\r").replace("^t", "\t").replace("^m", "\x0c").replace("^s", "\u00a0")
-                    rng.Text = processed
-                    count += 1
-                    if not replace_all:
-                        break
-                    if count >= MAX_REPLACEMENTS:
-                        break
-                    rng.Collapse(0)  # wdCollapseEnd — move past replacement
+
+                if not has_main_story and (replace_all or count == 0):
+                    limit = 1 if not replace_all else (MAX_REPLACEMENTS - count)
+                    count += _replace_in_range(doc.Content, limit)
+
+                if replace_all or count == 0:
+                    try:
+                        for shp in doc.Shapes:
+                            if (getattr(shp, "ID", None) or id(shp)) in seen_shapes:
+                                continue
+                            if shp.TextFrame.HasText:
+                                limit = 1 if not replace_all else (MAX_REPLACEMENTS - count)
+                                count += _replace_in_range(shp.TextFrame.TextRange, limit)
+                                if not replace_all and count >= 1:
+                                    break
+                    except Exception:
+                        pass
             finally:
                 doc.TrackRevisions = prev_tracking
                 if track_changes:
@@ -2285,13 +2387,15 @@ async def word_live_list_cross_reference_items(
 ) -> str:
     """[Windows only] List all available cross-reference targets of a given type.
 
-    Use this to discover which headings, bookmarks, figures, etc. can be
-    referenced, and their 1-based index for use with word_live_insert_cross_reference.
+    Use this to discover which headings, bookmarks, figures, tables, or custom
+    caption labels can be referenced, and their 1-based index for use with
+    word_live_insert_cross_reference.
 
     Args:
         filename: Document name or path (None = active document).
         ref_type: Type to list: "heading", "bookmark", "figure", "table", "equation",
-                  "footnote", "endnote".
+                  "footnote", "endnote", or any caption label in app.CaptionLabels
+                  (e.g., "Gambar", "Tabel", or a custom label).
 
     Returns:
         JSON with list of referenceable items and their indices.
@@ -2304,16 +2408,23 @@ async def word_live_list_cross_reference_items(
 
     valid_types = {"heading", "bookmark", "footnote", "endnote", "figure", "table", "equation"}
     ref_type_lower = ref_type.lower()
-    if ref_type_lower not in valid_types:
-        return json.dumps({
-            "error": f"Invalid ref_type '{ref_type}'. Use: {', '.join(sorted(valid_types))}"
-        })
 
     try:
         from word_document_server.core.word_com import get_word_app, find_document
 
         app = get_word_app()
         doc = find_document(app, filename)
+
+        custom_label = None
+        if ref_type_lower not in valid_types:
+            for cl in app.CaptionLabels:
+                if cl.Name.lower() == ref_type_lower:
+                    custom_label = cl.Name
+                    break
+            if custom_label is None:
+                return json.dumps({
+                    "error": f"Invalid ref_type '{ref_type}'. Use: {', '.join(sorted(valid_types))} or an existing Word caption label"
+                })
 
         result = []
 
@@ -2360,13 +2471,33 @@ async def word_live_list_cross_reference_items(
                     "text": text,
                 })
 
-        elif ref_type_lower in ("figure", "table", "equation"):
-            # Scan for captioned items (SEQ fields)
-            seq_label = {"figure": "Figure", "table": "Table", "equation": "Equation"}[ref_type_lower]
+        else:
+            # Caption-based items: built-in EN/ID aliases + any custom CaptionLabel
+            if custom_label is not None:
+                labels = (custom_label,)
+            else:
+                labels = {
+                    "figure": ("Figure", "Gambar"),
+                    "table": ("Table", "Tabel"),
+                    "equation": ("Equation", "Persamaan"),
+                }[ref_type_lower]
+            labels_lower = tuple(lbl.lower() for lbl in labels)
+
             idx = 1
             for i, p in enumerate(doc.Paragraphs, 1):
                 text = p.Range.Text.strip()
-                if text.startswith(seq_label):
+                if not text:
+                    continue
+                matched = text.lower().startswith(labels_lower)
+                if not matched:
+                    for fld in p.Range.Fields:
+                        code = fld.Code.Text.strip().lower()
+                        if code.startswith("seq ") and any(
+                            code[4:].strip().startswith(lbl) for lbl in labels_lower
+                        ):
+                            matched = True
+                            break
+                if matched:
                     result.append({
                         "index": idx,
                         "text": text[:100],
@@ -2559,6 +2690,982 @@ async def word_live_insert_equation(
             "equation": equation,
             "display_mode": display_mode,
             "omath_count": doc.OMaths.Count,
+        }, ensure_ascii=False)
+
+    except Exception as e:
+        return json.dumps({"error": describe_error(e)})
+
+
+def _ensure_caption_label(app, label: str) -> None:
+    """Register custom caption label in Word if not already present."""
+    label_lower = label.lower()
+    for cl in app.CaptionLabels:
+        if cl.Name.lower() == label_lower:
+            return
+    app.CaptionLabels.Add(label)
+
+
+def _set_line_spacing(para_fmt, lines: float) -> None:
+    """Apply line spacing in multiples (1.0, 1.5, 2.0, or custom)."""
+    if lines == 1.0:
+        para_fmt.LineSpacingRule = 0  # wdLineSpaceSingle
+    elif lines == 1.5:
+        para_fmt.LineSpacingRule = 1  # wdLineSpace1pt5
+    elif lines == 2.0:
+        para_fmt.LineSpacingRule = 2  # wdLineSpaceDouble
+    else:
+        para_fmt.LineSpacingRule = 5  # wdLineSpaceMultiple
+        para_fmt.LineSpacing = float(lines) * 12.0
+
+
+async def word_live_insert_caption(
+    filename: str = None,
+    label: str = "Gambar",
+    title: str = "",
+    by_chapter: bool = True,
+    chapter_number: Optional[int] = None,
+    start_number: Optional[int] = None,
+    target_mode: str = "index",
+    target_index: int = -1,
+    apply_to_all: bool = False,
+    target_type: str = None,
+    position: str = None,
+    alignment: str = None,
+    space_before: float = 0.0,
+    space_after: float = 0.0,
+    line_spacing: float = 1.0,
+    adjacent_line_spacing: float = 1.5,
+    keep_with_next: bool = None,
+    font_name: str = None,
+    font_size: float = None,
+    bold: bool = None,
+    italic: bool = None,
+) -> str:
+    """[Windows only] Insert a dynamic caption with STYLEREF/SEQ fields in an open Word document."""
+    if _MAC_AVAILABLE:
+        return json.dumps({"error": "word_live_insert_caption is not yet implemented on macOS"})
+    if sys.platform != "win32":
+        return json.dumps({"error": "Live editing is only available on Windows"})
+
+    align_map = {"left": 0, "center": 1, "right": 2, "justify": 3}
+    label = (label or "Gambar").strip()
+    is_table = (
+        target_type.lower() == "table"
+        if target_type
+        else ("tabel" in label.lower() or "table" in label.lower())
+    )
+    eff_pos = (position or ("above" if is_table else "below")).lower()
+    eff_align = (alignment or ("left" if is_table else "center")).lower()
+    if eff_align not in align_map:
+        return json.dumps({"error": f"Invalid alignment '{eff_align}'. Use: left, center, right, justify"})
+    if eff_pos not in ("above", "below"):
+        return json.dumps({"error": f"Invalid position '{eff_pos}'. Use: above, below"})
+    eff_keep = (is_table if keep_with_next is None else keep_with_next)
+
+    try:
+        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+
+        def _write_caption(cap_para) -> str:
+            try:
+                cap_para.Style = doc.Styles(-35)  # wdStyleCaption
+            except Exception:
+                try:
+                    cap_para.Style = doc.Styles("Caption")
+                except Exception:
+                    pass
+
+            cap_rng = cap_para.Range
+            cap_rng.Collapse(1)  # wdCollapseStart
+            cap_rng.Text = f"{label} "
+            r_switch = f" \\r {int(start_number)}" if start_number is not None else ""
+            if chapter_number is not None:
+                ins = doc.Range(cap_para.Range.End - 1, cap_para.Range.End - 1)
+                ins.Text = f"{chapter_number}."
+                ins = doc.Range(cap_para.Range.End - 1, cap_para.Range.End - 1)
+                doc.Fields.Add(Range=ins, Type=-1, Text=f"SEQ {label} \\* ARABIC{r_switch}", PreserveFormatting=False)
+            elif by_chapter:
+                ins = doc.Range(cap_para.Range.End - 1, cap_para.Range.End - 1)
+                doc.Fields.Add(Range=ins, Type=-1, Text="STYLEREF 1 \\s", PreserveFormatting=False)
+                ins = doc.Range(cap_para.Range.End - 1, cap_para.Range.End - 1)
+                ins.Text = "."
+                ins = doc.Range(cap_para.Range.End - 1, cap_para.Range.End - 1)
+                doc.Fields.Add(Range=ins, Type=-1, Text=f"SEQ {label} \\* ARABIC \\s 1", PreserveFormatting=False)
+            else:
+                ins = doc.Range(cap_para.Range.End - 1, cap_para.Range.End - 1)
+                doc.Fields.Add(Range=ins, Type=-1, Text=f"SEQ {label} \\* ARABIC{r_switch}", PreserveFormatting=False)
+
+            if title:
+                ins = doc.Range(cap_para.Range.End - 1, cap_para.Range.End - 1)
+                ins.Text = f" {title}"
+
+            fmt = cap_para.Format
+            fmt.Alignment = align_map[eff_align]
+            fmt.SpaceBefore = float(space_before)
+            fmt.SpaceAfter = float(space_after)
+            fmt.KeepWithNext = bool(eff_keep)
+            _set_line_spacing(fmt, line_spacing)
+
+            font = cap_para.Range.Font
+            if font_name is not None:
+                font.Name = font_name
+            if font_size is not None:
+                font.Size = float(font_size)
+            if bold is not None:
+                font.Bold = bool(bold)
+            if italic is not None:
+                font.Italic = bool(italic)
+
+            cap_para.Range.Fields.Update()
+
+            adj = cap_para.Previous() if eff_pos == "above" else cap_para.Next()
+            if adj is not None:
+                _set_line_spacing(adj.Format, adjacent_line_spacing)
+
+            return cap_para.Range.Text.strip()
+
+        inserted = []
+        skipped = 0
+
+        with undo_record(app, "MCP: Insert Caption", doc):
+            _ensure_caption_label(app, label)
+
+            if target_mode.lower() == "cursor" and not apply_to_all:
+                sel_rng = app.Selection.Range.Duplicate
+                sel_rng.Collapse(1)
+                sel_rng.InsertParagraphBefore()
+                cap_para = sel_rng.Paragraphs(1)
+                inserted.append(_write_caption(cap_para))
+            else:
+                coll = doc.Tables if is_table else doc.InlineShapes
+                count = coll.Count
+                if count == 0:
+                    kind = "tables" if is_table else "inline shapes"
+                    return json.dumps({"error": f"No {kind} found in document"})
+
+                if apply_to_all:
+                    indices = list(range(1, count + 1))
+                else:
+                    idx = count + 1 + target_index if target_index < 0 else target_index
+                    if idx < 1 or idx > count:
+                        return json.dumps({"error": f"target_index {target_index} out of range (1-{count})"})
+                    indices = [idx]
+
+                for idx in indices:
+                    obj = coll(idx)
+                    if is_table:
+                        tbl_start = obj.Range.Start
+                        if apply_to_all and tbl_start > 0:
+                            prev_p = doc.Range(tbl_start - 1, tbl_start - 1).Paragraphs(1)
+                            if _is_caption_para(prev_p, label):
+                                skipped += 1
+                                continue
+                        if eff_pos == "above":
+                            if tbl_start > 0:
+                                prev_para = doc.Range(tbl_start - 1, tbl_start - 1).Paragraphs(1)
+                                ins_pt = max(0, prev_para.Range.End - 1)
+                                r = doc.Range(ins_pt, ins_pt)
+                                r.InsertParagraphAfter()
+                                cap_para = doc.Range(obj.Range.Start - 1, obj.Range.Start - 1).Paragraphs(1)
+                            else:
+                                obj.Rows(1).Range.Select()
+                                app.Selection.SplitTable()
+                                cap_para = doc.Paragraphs(1)
+                        else:
+                            ins_pos = obj.Range.End
+                            rng = doc.Range(ins_pos, ins_pos)
+                            rng.InsertParagraphAfter()
+                            cap_para = rng.Paragraphs(rng.Paragraphs.Count)
+                    else:
+                        shape_para = obj.Range.Paragraphs(1)
+                        if apply_to_all:
+                            check_p = shape_para.Previous() if eff_pos == "above" else shape_para.Next()
+                            if _is_caption_para(check_p, label):
+                                skipped += 1
+                                continue
+                        rng = shape_para.Range.Duplicate
+                        if eff_pos == "above":
+                            rng.Collapse(1)
+                            rng.InsertParagraphBefore()
+                            cap_para = rng.Paragraphs(1)
+                        else:
+                            rng.InsertParagraphAfter()
+                            cap_para = rng.Paragraphs(rng.Paragraphs.Count)
+
+                    inserted.append(_write_caption(cap_para))
+
+        return json.dumps({
+            "success": True,
+            "document": doc.Name,
+            "label": label,
+            "by_chapter": by_chapter,
+            "captions_inserted": len(inserted),
+            "captions": inserted,
+            "skipped": skipped,
+        }, ensure_ascii=False)
+
+    except Exception as e:
+        return json.dumps({"error": describe_error(e)})
+
+
+async def word_live_update_fields(filename: str = None) -> str:
+    """[Windows only] Update all fields, story ranges, shapes, TOCs, and Tables of Figures."""
+    if _MAC_AVAILABLE:
+        return json.dumps({"error": "word_live_update_fields is not yet implemented on macOS"})
+    if sys.platform != "win32":
+        return json.dumps({"error": "Live editing is only available on Windows"})
+
+    try:
+        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+
+        stories_updated = 0
+        toc_count = 0
+        tof_count = 0
+
+        with undo_record(app, "MCP: Update Fields", doc):
+            doc.Fields.Update()
+
+            for story in doc.StoryRanges:
+                curr = story
+                while curr is not None:
+                    curr.Fields.Update()
+                    stories_updated += 1
+                    try:
+                        if curr.ShapeRange.Count > 0:
+                            for shp in curr.ShapeRange:
+                                if shp.TextFrame.HasText:
+                                    shp.TextFrame.TextRange.Fields.Update()
+                    except Exception:
+                        pass
+                    curr = curr.NextStoryRange
+
+            try:
+                for shp in doc.Shapes:
+                    if shp.TextFrame.HasText:
+                        shp.TextFrame.TextRange.Fields.Update()
+            except Exception:
+                pass
+
+            for toc in doc.TablesOfContents:
+                toc.Update()
+                toc_count += 1
+
+            for tof in doc.TablesOfFigures:
+                tof.Update()
+                tof_count += 1
+
+        return json.dumps({
+            "success": True,
+            "document": doc.Name,
+            "fields_count": doc.Fields.Count,
+            "stories_updated": stories_updated,
+            "toc_updated": toc_count,
+            "tof_updated": tof_count,
+        }, ensure_ascii=False)
+
+    except Exception as e:
+        return json.dumps({"error": describe_error(e)})
+
+
+async def word_live_insert_toc(
+    filename: str = None,
+    toc_type: str = "toc",
+    caption_label: str = None,
+    upper_heading_level: int = 1,
+    lower_heading_level: int = 3,
+    position: str = "cursor",
+    paragraph_index: int = None,
+    use_hyperlinks: bool = True,
+    include_page_numbers: bool = True,
+    right_align_page_numbers: bool = True,
+) -> str:
+    """[Windows only] Insert a Table of Contents, Table of Figures, or Table of Tables."""
+    if _MAC_AVAILABLE:
+        return json.dumps({"error": "word_live_insert_toc is not yet implemented on macOS"})
+    if sys.platform != "win32":
+        return json.dumps({"error": "Live editing is only available on Windows"})
+
+    toc_type_lower = (toc_type or "toc").lower()
+    if toc_type_lower not in ("toc", "figures", "tables"):
+        return json.dumps({"error": f"Invalid toc_type '{toc_type}'. Use: toc, figures, tables"})
+
+    try:
+        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+
+        if paragraph_index is not None:
+            if paragraph_index < 1 or paragraph_index > doc.Paragraphs.Count:
+                return json.dumps({
+                    "error": f"paragraph_index {paragraph_index} out of range (1-{doc.Paragraphs.Count})"
+                })
+            rng = doc.Paragraphs(paragraph_index).Range
+            rng.Collapse(1)
+        elif position == "start":
+            rng = doc.Range(0, 0)
+        elif position == "end":
+            rng = doc.Range()
+            rng.Collapse(0)
+        else:  # "cursor"
+            rng = app.Selection.Range
+            rng.Collapse(1)
+
+        with undo_record(app, "MCP: Insert TOC", doc):
+            if toc_type_lower == "toc":
+                doc.TablesOfContents.Add(
+                    Range=rng,
+                    UseHeadingStyles=True,
+                    UpperHeadingLevel=upper_heading_level,
+                    LowerHeadingLevel=lower_heading_level,
+                    UseHyperlinks=use_hyperlinks,
+                    IncludePageNumbers=include_page_numbers,
+                    RightAlignPageNumbers=right_align_page_numbers,
+                )
+                label_used = None
+            else:
+                label_used = caption_label or ("Gambar" if toc_type_lower == "figures" else "Tabel")
+                _ensure_caption_label(app, label_used)
+                doc.TablesOfFigures.Add(
+                    Range=rng,
+                    Caption=label_used,
+                    IncludeLabel=True,
+                    UseHyperlinks=use_hyperlinks,
+                    IncludePageNumbers=include_page_numbers,
+                    RightAlignPageNumbers=right_align_page_numbers,
+                )
+
+        return json.dumps({
+            "success": True,
+            "document": doc.Name,
+            "toc_type": toc_type_lower,
+            "caption_label": label_used,
+            "toc_count": doc.TablesOfContents.Count,
+            "tof_count": doc.TablesOfFigures.Count,
+        }, ensure_ascii=False)
+
+    except Exception as e:
+        return json.dumps({"error": describe_error(e)})
+
+
+def _parse_hex_color(color_rgb: str) -> int:
+    """Convert '#RRGGBB' or 'RRGGBB' hex string to Word COM BGR integer."""
+    c = color_rgb.strip().lstrip("#")
+    if len(c) != 6:
+        raise ValueError(f"Invalid color_rgb '{color_rgb}'. Expected 6-digit hex like '#000000'.")
+    r, g, b = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+    return r + (g << 8) + (b << 16)
+
+
+async def word_live_manage_style(
+    filename: Optional[str] = None,
+    action: str = "list",
+    style_name: Optional[str] = None,
+    style_type: str = "paragraph",
+    base_style: Optional[str] = None,
+    next_paragraph_style: Optional[str] = None,
+    font_name: Optional[str] = None,
+    font_size: Optional[float] = None,
+    bold: Optional[bool] = None,
+    italic: Optional[bool] = None,
+    underline: Optional[bool] = None,
+    color_rgb: Optional[str] = None,
+    alignment: Optional[str] = None,
+    line_spacing: Optional[float] = None,
+    line_spacing_rule: Optional[str] = None,
+    space_before: Optional[float] = None,
+    space_after: Optional[float] = None,
+    first_line_indent: Optional[float] = None,
+    left_indent: Optional[float] = None,
+    keep_with_next: Optional[bool] = None,
+    keep_together: Optional[bool] = None,
+    enable_numbering: Optional[bool] = None,
+    number_prefix: Optional[str] = None,
+) -> str:
+    """[Windows only] List, get, create, update, or delete Word styles in an open document."""
+    if _MAC_AVAILABLE:
+        return json.dumps({"error": "word_live_manage_style is not yet implemented on macOS"})
+    if sys.platform != "win32":
+        return json.dumps({"error": "Live editing is only available on Windows"})
+
+    act = (action or "list").lower()
+    if act not in ("list", "get", "create", "update", "delete"):
+        return json.dumps({"error": f"Invalid action '{action}'. Use: list, get, create, update, delete"})
+    if act != "list" and not style_name:
+        return json.dumps({"error": f"style_name is required for action='{act}'"})
+
+    align_map = {"left": 0, "center": 1, "right": 2, "justify": 3}
+    align_rev = {v: k for k, v in align_map.items()}
+    stype_map = {"paragraph": 1, "character": 2}
+    stype_lower = (style_type or "paragraph").lower()
+    if stype_lower not in stype_map:
+        return json.dumps({"error": f"Invalid style_type '{style_type}'. Use: paragraph, character"})
+    if alignment is not None and alignment.lower() not in align_map:
+        return json.dumps({"error": f"Invalid alignment '{alignment}'. Use: left, center, right, justify"})
+
+    rule_lower = line_spacing_rule.lower() if line_spacing_rule else None
+    if rule_lower is not None and rule_lower not in ("multiple", "exact", "at_least"):
+        return json.dumps({"error": f"Invalid line_spacing_rule '{line_spacing_rule}'. Use: multiple, exact, at_least"})
+
+    color_int = None
+    if color_rgb is not None:
+        try:
+            color_int = _parse_hex_color(color_rgb)
+        except ValueError as e:
+            return json.dumps({"error": str(e)})
+
+    try:
+        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+
+        def _serialize_style(s) -> dict:
+            f = s.Font
+            info = {
+                "name": s.NameLocal,
+                "builtin": bool(getattr(s, "BuiltIn", False)),
+                "type": "character" if getattr(s, "Type", 1) == 2 else "paragraph",
+                "font": {
+                    "name": f.Name,
+                    "size": f.Size,
+                    "bold": bool(f.Bold),
+                    "italic": bool(f.Italic),
+                    "underline": bool(f.Underline),
+                    "color": f.Color,
+                },
+            }
+            if getattr(s, "Type", 1) == 1:
+                pf = s.ParagraphFormat
+                info["paragraph"] = {
+                    "alignment": align_rev.get(pf.Alignment, pf.Alignment),
+                    "line_spacing_rule": pf.LineSpacingRule,
+                    "line_spacing": pf.LineSpacing,
+                    "space_before": pf.SpaceBefore,
+                    "space_after": pf.SpaceAfter,
+                    "first_line_indent": pf.FirstLineIndent,
+                    "left_indent": pf.LeftIndent,
+                    "keep_with_next": bool(pf.KeepWithNext),
+                    "keep_together": bool(pf.KeepTogether),
+                }
+            return info
+
+        if act == "list":
+            styles = []
+            for s in doc.Styles:
+                try:
+                    styles.append({
+                        "name": s.NameLocal,
+                        "builtin": bool(getattr(s, "BuiltIn", False)),
+                        "type": "character" if getattr(s, "Type", 1) == 2 else "paragraph",
+                        "in_use": bool(getattr(s, "InUse", False)),
+                    })
+                except Exception:
+                    continue
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "styles": styles,
+                "count": len(styles),
+            }, ensure_ascii=False)
+
+        if act == "get":
+            try:
+                style = doc.Styles(style_name)
+            except Exception:
+                return json.dumps({"error": f"Style '{style_name}' not found"})
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "style": _serialize_style(style),
+            }, ensure_ascii=False)
+
+        def _apply_style_props(style) -> None:
+            if base_style is not None:
+                style.BaseStyle = base_style
+            if next_paragraph_style is not None and getattr(style, "Type", 1) == 1:
+                style.NextParagraphStyle = next_paragraph_style
+
+            f = style.Font
+            if font_name is not None:
+                f.Name = font_name
+            if font_size is not None:
+                f.Size = float(font_size)
+            if bold is not None:
+                f.Bold = bool(bold)
+            if italic is not None:
+                f.Italic = bool(italic)
+            if underline is not None:
+                f.Underline = 1 if underline else 0
+            if color_int is not None:
+                f.Color = color_int
+
+            if getattr(style, "Type", 1) == 1:
+                pf = style.ParagraphFormat
+                if alignment is not None:
+                    pf.Alignment = align_map[alignment.lower()]
+                if line_spacing is not None:
+                    if rule_lower == "exact":
+                        pf.LineSpacingRule = 4  # wdLineSpaceExactly
+                        pf.LineSpacing = float(line_spacing)
+                    elif rule_lower == "at_least":
+                        pf.LineSpacingRule = 3  # wdLineSpaceAtLeast
+                        pf.LineSpacing = float(line_spacing)
+                    else:
+                        _set_line_spacing(pf, float(line_spacing))
+                if space_before is not None:
+                    pf.SpaceBefore = float(space_before)
+                if space_after is not None:
+                    pf.SpaceAfter = float(space_after)
+                if first_line_indent is not None:
+                    pf.FirstLineIndent = float(first_line_indent)
+                if left_indent is not None:
+                    pf.LeftIndent = float(left_indent)
+                if keep_with_next is not None:
+                    pf.KeepWithNext = bool(keep_with_next)
+                if keep_together is not None:
+                    pf.KeepTogether = bool(keep_together)
+
+                if enable_numbering is False:
+                    style.LinkToListTemplate(ListTemplate=None)
+                elif enable_numbering is True or number_prefix is not None:
+                    m = re.search(r"(\d+)\s*$", style.NameLocal)
+                    level = max(1, min(9, int(m.group(1)))) if m else 1
+                    lt = None
+                    if level > 1:
+                        try:
+                            lt = doc.Styles(-2).ListTemplate  # reuse Heading 1 ListTemplate if linked
+                        except Exception:
+                            lt = None
+                    if lt is None:
+                        lt = doc.ListTemplates.Add(OutlineNumbered=True)
+                    lv = lt.ListLevels(level)
+                    num_tokens = ".".join(f"%{i}" for i in range(1, level + 1))
+                    lv.NumberFormat = f"{number_prefix or ''}{num_tokens}"
+                    lv.NumberStyle = 0  # wdListNumberStyleArabic
+                    lv.StartAt = 1
+                    lv.LinkedStyle = style.NameLocal
+                    style.LinkToListTemplate(ListTemplate=lt, ListLevelNumber=level)
+
+        if act == "create":
+            exists = False
+            try:
+                _ = doc.Styles(style_name)
+                exists = True
+            except Exception:
+                pass
+            if exists:
+                return json.dumps({"error": f"Style '{style_name}' already exists. Use action='update'."})
+            with undo_record(app, f"MCP: Create Style {style_name}", doc):
+                style = doc.Styles.Add(Name=style_name, Type=stype_map[stype_lower])
+                _apply_style_props(style)
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "create",
+                "style": _serialize_style(style),
+            }, ensure_ascii=False)
+
+        if act == "update":
+            try:
+                style = doc.Styles(style_name)
+            except Exception:
+                return json.dumps({"error": f"Style '{style_name}' not found"})
+            with undo_record(app, f"MCP: Update Style {style_name}", doc):
+                _apply_style_props(style)
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "update",
+                "style": _serialize_style(style),
+            }, ensure_ascii=False)
+
+        # act == "delete"
+        try:
+            style = doc.Styles(style_name)
+        except Exception:
+            return json.dumps({"error": f"Style '{style_name}' not found"})
+        if getattr(style, "BuiltIn", False):
+            return json.dumps({
+                "error": f"Built-in Word style '{style_name}' cannot be deleted."
+            })
+        try:
+            with undo_record(app, f"MCP: Delete Style {style_name}", doc):
+                style.Delete()
+        except Exception as e:
+            return json.dumps({
+                "error": f"Cannot delete style '{style_name}' (built-in Word styles cannot be deleted): {describe_error(e)}"
+            })
+        return json.dumps({
+            "success": True,
+            "document": doc.Name,
+            "action": "delete",
+            "deleted_style": style_name,
+        }, ensure_ascii=False)
+
+    except Exception as e:
+        return json.dumps({"error": describe_error(e)})
+
+
+_PT_PER_CM = 72.0 / 2.54
+
+
+def _resolve_target_range(app, doc, paragraph_index: Optional[int] = None, target_text: Optional[str] = None, collapse_end: bool = True):
+    """Resolve an insertion/anchor Range from target_text, paragraph_index, or active Selection."""
+    if target_text:
+        if paragraph_index is not None:
+            if paragraph_index < 1 or paragraph_index > doc.Paragraphs.Count:
+                raise ValueError(f"paragraph_index {paragraph_index} out of range (1-{doc.Paragraphs.Count})")
+            rng = doc.Paragraphs(paragraph_index).Range.Duplicate
+        else:
+            rng = doc.Content.Duplicate
+        rng.Find.ClearFormatting()
+        if not rng.Find.Execute(FindText=target_text, Forward=True, Wrap=0):
+            raise ValueError(f"target_text '{target_text}' not found")
+        if collapse_end:
+            rng.Collapse(0)
+        return rng
+    if paragraph_index is not None:
+        if paragraph_index < 1 or paragraph_index > doc.Paragraphs.Count:
+            raise ValueError(f"paragraph_index {paragraph_index} out of range (1-{doc.Paragraphs.Count})")
+        rng = doc.Paragraphs(paragraph_index).Range.Duplicate
+        end_pos = max(rng.Start, rng.End - 1)
+        rng.SetRange(end_pos, end_pos)
+        return rng
+    rng = app.Selection.Range.Duplicate
+    if collapse_end:
+        rng.Collapse(0)
+    return rng
+
+
+def _is_caption_para(para, label: Optional[str] = None) -> bool:
+    """Check if a paragraph looks like a caption (style, SEQ field, or label prefix)."""
+    if para is None:
+        return False
+    try:
+        if para.Style.NameLocal.lower() in ("caption", "keterangan"):
+            return True
+    except Exception:
+        pass
+    try:
+        txt = para.Range.Text.strip().lower()
+        prefixes = (label.lower(),) if label else ("gambar", "figure", "tabel", "table")
+        if txt.startswith(prefixes):
+            return True
+        seq_needle = f"seq {label}".lower() if label else "seq "
+        for fld in para.Range.Fields:
+            if seq_needle in fld.Code.Text.lower():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+async def word_live_manage_images(
+    filename: Optional[str] = None,
+    action: str = "list",
+    image_index: int = 1,
+    width_cm: Optional[float] = None,
+    height_cm: Optional[float] = None,
+    lock_aspect_ratio: bool = True,
+) -> str:
+    """[Windows only] List, resize, or delete inline and floating picture shapes in an open Word document."""
+    if _MAC_AVAILABLE:
+        return json.dumps({"error": "word_live_manage_images is not yet implemented on macOS"})
+    if sys.platform != "win32":
+        return json.dumps({"error": "Live editing is only available on Windows"})
+
+    act = (action or "list").lower()
+    if act not in ("list", "resize", "delete"):
+        return json.dumps({"error": f"Invalid action '{action}'. Use: list, resize, delete"})
+    if act == "resize" and width_cm is None and height_cm is None:
+        return json.dumps({"error": "Provide width_cm and/or height_cm for action='resize'"})
+
+    try:
+        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+
+        images = []
+        for ishp in doc.InlineShapes:
+            if getattr(ishp, "Type", 3) in (3, 4):  # wdInlineShapePicture / LinkedPicture
+                images.append(("inline", ishp))
+        for shp in doc.Shapes:
+            if getattr(shp, "Type", None) in (11, 13):  # msoLinkedPicture / msoPicture
+                images.append(("floating", shp))
+
+        if act == "list":
+            items = []
+            for idx, (kind, obj) in enumerate(images, 1):
+                para = None
+                try:
+                    para = obj.Range.Paragraphs(1) if kind == "inline" else obj.Anchor.Paragraphs(1)
+                except Exception:
+                    pass
+                surrounding = para.Range.Text.strip()[:120] if para is not None else ""
+                has_caption = False
+                if para is not None:
+                    try:
+                        has_caption = _is_caption_para(para.Previous()) or _is_caption_para(para.Next())
+                    except Exception:
+                        pass
+                w_pt = float(obj.Width)
+                h_pt = float(obj.Height)
+                items.append({
+                    "index": idx,
+                    "kind": kind,
+                    "width_pt": round(w_pt, 2),
+                    "height_pt": round(h_pt, 2),
+                    "width_cm": round(w_pt / _PT_PER_CM, 2),
+                    "height_cm": round(h_pt / _PT_PER_CM, 2),
+                    "surrounding_text": surrounding,
+                    "has_caption": has_caption,
+                })
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "images": items,
+                "count": len(items),
+            }, ensure_ascii=False)
+
+        if image_index < 1 or image_index > len(images):
+            return json.dumps({"error": f"image_index {image_index} out of range (1-{len(images)})"})
+
+        kind, obj = images[image_index - 1]
+        if act == "resize":
+            with undo_record(app, f"MCP: Resize Image {image_index}", doc):
+                obj.LockAspectRatio = -1 if lock_aspect_ratio else 0
+                if width_cm is not None:
+                    obj.Width = float(width_cm) * _PT_PER_CM
+                if height_cm is not None:
+                    obj.Height = float(height_cm) * _PT_PER_CM
+            w_pt = float(obj.Width)
+            h_pt = float(obj.Height)
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "resize",
+                "image_index": image_index,
+                "kind": kind,
+                "width_pt": round(w_pt, 2),
+                "height_pt": round(h_pt, 2),
+                "width_cm": round(w_pt / _PT_PER_CM, 2),
+                "height_cm": round(h_pt / _PT_PER_CM, 2),
+            }, ensure_ascii=False)
+
+        with undo_record(app, f"MCP: Delete Image {image_index}", doc):
+            obj.Delete()
+        return json.dumps({
+            "success": True,
+            "document": doc.Name,
+            "action": "delete",
+            "deleted_index": image_index,
+            "kind": kind,
+        }, ensure_ascii=False)
+
+    except Exception as e:
+        return json.dumps({"error": describe_error(e)})
+
+
+async def word_live_manage_footnotes(
+    filename: Optional[str] = None,
+    action: str = "list",
+    footnote_index: Optional[int] = None,
+    text: Optional[str] = None,
+    paragraph_index: Optional[int] = None,
+    target_text: Optional[str] = None,
+) -> str:
+    """[Windows only] List, add, update, or delete footnotes in an open Word document."""
+    if _MAC_AVAILABLE:
+        return json.dumps({"error": "word_live_manage_footnotes is not yet implemented on macOS"})
+    if sys.platform != "win32":
+        return json.dumps({"error": "Live editing is only available on Windows"})
+
+    act = (action or "list").lower()
+    if act not in ("list", "add", "update", "delete"):
+        return json.dumps({"error": f"Invalid action '{action}'. Use: list, add, update, delete"})
+    if act in ("add", "update") and not text:
+        return json.dumps({"error": f"text is required for action='{act}'"})
+
+    try:
+        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+
+        if act == "list":
+            items = []
+            for i in range(1, doc.Footnotes.Count + 1):
+                fn = doc.Footnotes(i)
+                ref_para = ""
+                try:
+                    ref_para = fn.Reference.Paragraphs(1).Range.Text.strip()[:120]
+                except Exception:
+                    pass
+                items.append({
+                    "index": i,
+                    "text": fn.Range.Text.strip(),
+                    "reference_paragraph": ref_para,
+                })
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "footnotes": items,
+                "count": len(items),
+            }, ensure_ascii=False)
+
+        if act == "add":
+            try:
+                rng = _resolve_target_range(app, doc, paragraph_index=paragraph_index, target_text=target_text, collapse_end=True)
+            except ValueError as e:
+                return json.dumps({"error": str(e)})
+            with undo_record(app, "MCP: Add Footnote", doc):
+                fn = doc.Footnotes.Add(Range=rng)
+                _set_range_text_chunked(fn.Range, text)
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "add",
+                "footnote_count": doc.Footnotes.Count,
+            }, ensure_ascii=False)
+
+        if footnote_index is None or footnote_index < 1 or footnote_index > doc.Footnotes.Count:
+            return json.dumps({"error": f"footnote_index {footnote_index} out of range (1-{doc.Footnotes.Count})"})
+
+        fn = doc.Footnotes(footnote_index)
+        if act == "update":
+            with undo_record(app, f"MCP: Update Footnote {footnote_index}", doc):
+                _set_range_text_chunked(fn.Range, text)
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "update",
+                "footnote_index": footnote_index,
+                "text": text,
+            }, ensure_ascii=False)
+
+        with undo_record(app, f"MCP: Delete Footnote {footnote_index}", doc):
+            fn.Delete()
+        return json.dumps({
+            "success": True,
+            "document": doc.Name,
+            "action": "delete",
+            "deleted_index": footnote_index,
+            "footnote_count": doc.Footnotes.Count,
+        }, ensure_ascii=False)
+
+    except Exception as e:
+        return json.dumps({"error": describe_error(e)})
+
+
+async def word_live_manage_hyperlinks(
+    filename: Optional[str] = None,
+    action: str = "list",
+    hyperlink_index: Optional[int] = None,
+    address: Optional[str] = None,
+    sub_address: Optional[str] = None,
+    text_to_display: Optional[str] = None,
+    screen_tip: Optional[str] = None,
+    paragraph_index: Optional[int] = None,
+    target_text: Optional[str] = None,
+) -> str:
+    """[Windows only] List, add, update, or delete hyperlinks in an open Word document."""
+    if _MAC_AVAILABLE:
+        return json.dumps({"error": "word_live_manage_hyperlinks is not yet implemented on macOS"})
+    if sys.platform != "win32":
+        return json.dumps({"error": "Live editing is only available on Windows"})
+
+    act = (action or "list").lower()
+    if act not in ("list", "add", "update", "delete"):
+        return json.dumps({"error": f"Invalid action '{action}'. Use: list, add, update, delete"})
+    if act == "add" and not address and not sub_address:
+        return json.dumps({"error": "Provide address and/or sub_address for action='add'"})
+
+    try:
+        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+
+        if act == "list":
+            items = []
+            for i in range(1, doc.Hyperlinks.Count + 1):
+                hl = doc.Hyperlinks(i)
+                items.append({
+                    "index": i,
+                    "text": getattr(hl, "TextToDisplay", ""),
+                    "address": getattr(hl, "Address", ""),
+                    "sub_address": getattr(hl, "SubAddress", ""),
+                    "screen_tip": getattr(hl, "ScreenTip", ""),
+                })
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "hyperlinks": items,
+                "count": len(items),
+            }, ensure_ascii=False)
+
+        if act == "add":
+            try:
+                rng = _resolve_target_range(
+                    app, doc,
+                    paragraph_index=paragraph_index,
+                    target_text=target_text,
+                    collapse_end=(target_text is None),
+                )
+            except ValueError as e:
+                return json.dumps({"error": str(e)})
+            display = text_to_display or target_text or address or sub_address
+            with undo_record(app, "MCP: Add Hyperlink", doc):
+                doc.Hyperlinks.Add(
+                    Anchor=rng,
+                    Address=address or "",
+                    SubAddress=sub_address or "",
+                    ScreenTip=screen_tip or "",
+                    TextToDisplay=display,
+                )
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "add",
+                "hyperlink_count": doc.Hyperlinks.Count,
+            }, ensure_ascii=False)
+
+        if hyperlink_index is None or hyperlink_index < 1 or hyperlink_index > doc.Hyperlinks.Count:
+            return json.dumps({"error": f"hyperlink_index {hyperlink_index} out of range (1-{doc.Hyperlinks.Count})"})
+
+        hl = doc.Hyperlinks(hyperlink_index)
+        if act == "update":
+            with undo_record(app, f"MCP: Update Hyperlink {hyperlink_index}", doc):
+                if address is not None:
+                    hl.Address = address
+                if sub_address is not None:
+                    hl.SubAddress = sub_address
+                if text_to_display is not None:
+                    hl.TextToDisplay = text_to_display
+                if screen_tip is not None:
+                    hl.ScreenTip = screen_tip
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "update",
+                "hyperlink_index": hyperlink_index,
+            }, ensure_ascii=False)
+
+        with undo_record(app, f"MCP: Delete Hyperlink {hyperlink_index}", doc):
+            hl.Delete()
+        return json.dumps({
+            "success": True,
+            "document": doc.Name,
+            "action": "delete",
+            "deleted_index": hyperlink_index,
+            "hyperlink_count": doc.Hyperlinks.Count,
         }, ensure_ascii=False)
 
     except Exception as e:

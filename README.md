@@ -56,7 +56,63 @@ https://github.com/user-attachments/assets/fbb09af4-1e25-4e49-94d0-45b363278810
 - **Threaded comments** — Add, reply, resolve, and delete comments like a human reviewer.
 - **Layout diagnostics** — Detects formatting problems before they become print disasters.
 - **Equations & cross-references** — Insert math formulas and auto-updating references.
-- **120 tools** — The most comprehensive Word MCP server available.
+- **120+ tools** — Comprehensive Word MCP server with full academic and live editing workflows.
+
+## AnxerConfig Fork Enhancements (`word-mcp-live-AnxerConfig`)
+
+This fork extends the Windows COM live editing suite for academic writing (Indonesian & English theses/papers), automated layout compliance, and long-document workflows:
+
+### 1. Academic Dynamic Captions (`word_live_insert_caption`)
+- **Dynamic & Manual Chapter Numbering:** Generates `STYLEREF 1 \s` + `.` + `SEQ <label> \* ARABIC \s 1` fields (e.g., `Gambar 2.1`, `Tabel 2.1`, resetting automatically on each `Heading 1`), or accepts manual `chapter_number` and `start_number` (`\r <start_number>`) for documents with manually typed chapter headings.
+- **Indonesian & Custom Labels:** Automatically registers custom labels via `app.CaptionLabels.Add`, supporting `"Gambar"`, `"Tabel"`, `"Figure"`, `"Table"`, and arbitrary custom labels.
+- **Academic Layout & Spacing Defaults (All Overridable):**
+  - **Tables:** Inserted outside above the table, left-aligned, `SpaceBefore=0`, `SpaceAfter=0`, `KeepWithNext=True`, single-spaced (`1.0`), with `1.5` line spacing applied to the preceding paragraph.
+  - **Figures:** Inserted below the figure, centered, `SpaceBefore=0`, `SpaceAfter=0`, single-spaced (`1.0`), with `1.5` line spacing applied to the following paragraph.
+- **Single, Cursor, and Bulk Modes:** Supports targeting by index (`target_index=-1` for the last object), active cursor (`target_mode="cursor"`), or batch-captioning every uncaptioned image/table (`apply_to_all=True`).
+
+### 2. Live References & Table of Contents (`word_live_insert_toc`, `word_live_update_fields`, `word_live_list_cross_reference_items`)
+- **Unified TOC / List of Figures / List of Tables (`word_live_insert_toc`):** Inserts a Table of Contents (`toc_type="toc"`), List of Figures (`toc_type="figures"`, default label `"Gambar"`), or List of Tables (`toc_type="tables"`, default label `"Tabel"`) using `doc.TablesOfContents.Add` and `doc.TablesOfFigures.Add`.
+- **Global Field Refresh (`word_live_update_fields`):** Updates `doc.Fields`, all `doc.StoryRanges` (including `NextStoryRange` and text frames in headers, footers, and textboxes), `doc.Shapes`, `TablesOfContents`, and `TablesOfFigures` in one undoable step.
+- **Localized Cross-Reference Discovery (`word_live_list_cross_reference_items`):** Upgraded in-place to recognize `"Gambar"`, `"Tabel"`, `"Persamaan"`, and any custom label registered in `app.CaptionLabels`.
+
+### 3. Full Live Style CRUD & Auto-Numbering (`word_live_manage_style`)
+- **Complete Lifecycle (`list`, `get`, `create`, `update`, `delete`):** Inspect and edit built-in styles (`Heading 1`, `Heading 2`, `Normal`, `Caption`) or manage custom paragraph and character styles (`base_style`, `next_paragraph_style`).
+- **Full Typography & Paragraph Control:** Configure `font_name`, `font_size`, `bold`, `italic`, `underline`, `color_rgb`, `alignment`, `line_spacing` (`1.0`, `1.15`, `1.5`, `2.0`, or exact/at-least `pt`), `space_before`, `space_after`, `first_line_indent`, `left_indent`, `keep_with_next`, and `keep_together`.
+- **Custom Heading Numbering:** Optionally attach an outline `ListTemplate` (`enable_numbering=True`, `number_prefix="BAB "`) via `LinkToListTemplate` so `STYLEREF 1 \s` extracts chapter numbers cleanly even with custom prefixes.
+- **Built-in Protection:** Safely refuses deletion of built-in Word styles (`style.BuiltIn`) and wraps all mutations in `undo_record`.
+
+### 4. Extended Live Editing (`word_live_replace_text`, `word_live_manage_images`, `word_live_manage_footnotes`, `word_live_manage_hyperlinks`)
+- **>255-Character Find & Replace Across All Stories (`word_live_replace_text`):** Bypasses Word COM's 255-character `Find.Execute` limit using safe `Range.Text` chunking and searches across all `doc.StoryRanges` (body, headers, footers, footnotes, and textboxes).
+- **Live Image Management (`word_live_manage_images`):** List inline and floating pictures with dimensions (`cm` and `pt`), surrounding paragraph text, and caption status (`has_caption`), or resize (`width_cm`/`height_cm`, `lock_aspect_ratio`) and delete by index.
+- **Live Footnotes & Hyperlinks (`word_live_manage_footnotes`, `word_live_manage_hyperlinks`):** List, add, update, and delete footnotes (with explicit `fn.Range.Text` chunked writing and `reference_paragraph` context) and external/internal hyperlinks (`address` and `sub_address`).
+
+### Local Fork `mcp_config.json` Example
+
+```json
+{
+  "mcpServers": {
+    "word-live": {
+      "command": "D:/word-mcp-live-AnxerConfig/.venv/Scripts/python.exe",
+      "args": ["D:/word-mcp-live-AnxerConfig/word_mcp_server.py"],
+      "env": {
+        "MCP_AUTHOR": "Your Name",
+        "MCP_AUTHOR_INITIALS": "YN"
+      }
+    }
+  }
+}
+```
+
+### Example Prompts (Fork Workflows)
+
+```text
+"Configure Heading 1 with Times New Roman 14pt bold, centered, and automatic 'BAB ' numbering"
+"Add dynamic captions ('Gambar') below every uncaptioned image in the open document"
+"Insert a Table caption above the last table using manual chapter_number=2 and start_number=1"
+"Insert a List of Figures ('Gambar') at the cursor and refresh all fields and TOCs"
+"Replace a 400-character disclaimer across the body, headers, and textboxes"
+"List all images without captions and resize image 1 to 12 cm wide"
+```
 
 ## Quick Start
 

@@ -6,6 +6,7 @@ Supports multiple transports: stdio, sse, and streamable-http using standalone F
 
 import os
 import sys
+from typing import Optional
 from dotenv import load_dotenv
 
 # Load environment variables from .env file. This must run before anything
@@ -1638,11 +1639,365 @@ def register_tools():
         filename: str = None,
         ref_type: str = "heading",
     ):
-        """[Windows only] List available cross-reference targets in a Word document.
-        Returns items that can be referenced with word_live_insert_cross_reference.
-        ref_type: heading, bookmark, figure, table, equation, footnote, endnote.
-        Requires Word running."""
+        """[Windows only] List available cross-reference targets in an open Word document.
+
+        Returns 1-based indexed items that can be referenced with word_live_insert_cross_reference.
+        Recognizes standard types ("heading", "bookmark", "figure", "table", "equation",
+        "footnote", "endnote"), Indonesian caption labels ("Gambar", "Tabel"), and any custom
+        label registered in Word's CaptionLabels collection.
+
+        Args:
+            filename: Document name or path (None = active document).
+            ref_type: Target type or caption label name to list.
+
+        Returns:
+            JSON string containing the list of referenceable items and their count.
+        """
         return live_tools.word_live_list_cross_reference_items(filename, ref_type)
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Word Live Insert Caption",
+            destructiveHint=True,
+        ),
+    )
+    def word_live_insert_caption(
+        filename: str = None,
+        label: str = "Gambar",
+        title: str = "",
+        by_chapter: bool = True,
+        chapter_number: Optional[int] = None,
+        start_number: Optional[int] = None,
+        target_mode: str = "index",
+        target_index: int = -1,
+        apply_to_all: bool = False,
+        target_type: str = None,
+        position: str = None,
+        alignment: str = None,
+        space_before: float = 0.0,
+        space_after: float = 0.0,
+        line_spacing: float = 1.0,
+        adjacent_line_spacing: float = 1.5,
+        keep_with_next: bool = None,
+        font_name: str = None,
+        font_size: float = None,
+        bold: bool = None,
+        italic: bool = None,
+    ):
+        """[Windows only] Insert a dynamic caption with Word STYLEREF and SEQ fields into an open Word document.
+
+        Automatically registers custom labels via app.CaptionLabels.Add if not yet present.
+        Numbering behavior:
+        - When chapter_number is provided (e.g., chapter_number=1), inserts literal '<chapter_number>.'
+          followed by 'SEQ <label> \\* ARABIC' (adding '\\r <start_number>' when start_number is set).
+          This allows dynamic numbering like '1.1', '1.2' and resetting to '2.1' for manual chapter headings.
+        - When chapter_number is None and by_chapter=True, inserts 'STYLEREF 1 \\s' + '.' +
+          'SEQ <label> \\* ARABIC \\s 1' (e.g., 'Gambar 2.1', resetting on each Heading 1).
+        - When chapter_number is None and by_chapter=False, inserts 'SEQ <label> \\* ARABIC'
+          (adding '\\r <start_number>' when start_number is set).
+
+        Default layout rules (all overridable):
+        - Tables (label contains 'Tabel'/'Table'): placed outside above the table, left-aligned,
+          SpaceBefore=0, SpaceAfter=0, KeepWithNext=True, caption line spacing=1.0, and the
+          preceding paragraph's line spacing set to 1.5.
+        - Figures (label contains 'Gambar'/'Figure'): placed below the figure, centered,
+          SpaceBefore=0, SpaceAfter=0, caption line spacing=1.0, and the following paragraph's
+          line spacing set to 1.5.
+
+        Args:
+            filename: Document name or path (None = active document).
+            label: Caption label (e.g., "Gambar", "Tabel", "Figure", "Table", or custom).
+            title: Optional caption title text appended after the dynamic number.
+            by_chapter: Include chapter prefix from Heading 1 via STYLEREF 1 (default True, ignored when chapter_number is set).
+            chapter_number: Optional manual chapter number prefix (e.g., 1 -> "1.1", "1.2").
+            start_number: Optional explicit sequence reset value via SEQ '\\r <start_number>'.
+            target_mode: "index" (target table/figure by target_index) or "cursor" (active cursor).
+            target_index: 1-based index or negative index (default -1 = last object).
+            apply_to_all: If True, caption all uncaptioned tables or figures in the document.
+            target_type: Optional override ("figure" or "table") for custom labels.
+            position: Optional override ("above" or "below").
+            alignment: Optional override ("left", "center", "right", "justify").
+            space_before: Paragraph space before in points (default 0.0).
+            space_after: Paragraph space after in points (default 0.0).
+            line_spacing: Caption paragraph line spacing multiplier (default 1.0).
+            adjacent_line_spacing: Line spacing multiplier for adjacent paragraph (default 1.5).
+            keep_with_next: Optional override for KeepWithNext (defaults to True for tables).
+            font_name: Optional font family override (defaults to built-in Caption style).
+            font_size: Optional font size override in points.
+            bold: Optional bold override.
+            italic: Optional italic override.
+
+        Returns:
+            JSON string with inserted caption count, text list, and skipped count.
+        """
+        return live_tools.word_live_insert_caption(
+            filename, label, title, by_chapter, chapter_number, start_number,
+            target_mode, target_index, apply_to_all, target_type, position,
+            alignment, space_before, space_after, line_spacing,
+            adjacent_line_spacing, keep_with_next, font_name, font_size,
+            bold, italic,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Word Live Update Fields",
+            destructiveHint=True,
+        ),
+    )
+    def word_live_update_fields(filename: str = None):
+        """[Windows only] Update all fields, story ranges, shapes, and tables of contents/figures in an open Word document.
+
+        Refreshes doc.Fields, all doc.StoryRanges (including headers, footers, and textboxes/shapes),
+        doc.Shapes text frames, all TablesOfContents, and all TablesOfFigures in a single undoable step.
+
+        Args:
+            filename: Document name or path (None = active document).
+
+        Returns:
+            JSON string with counts of fields, story ranges, TOCs, and TOFs updated.
+        """
+        return live_tools.word_live_update_fields(filename)
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Word Live Insert Table of Contents or Figures",
+            destructiveHint=True,
+        ),
+    )
+    def word_live_insert_toc(
+        filename: str = None,
+        toc_type: str = "toc",
+        caption_label: str = None,
+        upper_heading_level: int = 1,
+        lower_heading_level: int = 3,
+        position: str = "cursor",
+        paragraph_index: int = None,
+        use_hyperlinks: bool = True,
+        include_page_numbers: bool = True,
+        right_align_page_numbers: bool = True,
+    ):
+        """[Windows only] Insert a Table of Contents, Table of Figures, or Table of Tables into an open Word document.
+
+        Uses doc.TablesOfContents.Add for toc_type="toc" and doc.TablesOfFigures.Add for
+        toc_type="figures" or "tables".
+
+        Args:
+            filename: Document name or path (None = active document).
+            toc_type: "toc" (Table of Contents), "figures" (List of Figures), or "tables" (List of Tables).
+            caption_label: Caption label for figures/tables (defaults to "Gambar" for figures, "Tabel" for tables).
+            upper_heading_level: Highest heading level to include in TOC (default 1).
+            lower_heading_level: Lowest heading level to include in TOC (default 3).
+            position: Insertion position: "cursor" (default), "start", or "end".
+            paragraph_index: Optional 1-based paragraph index to insert before (overrides position).
+            use_hyperlinks: Make entries clickable hyperlinks (default True).
+            include_page_numbers: Include page numbers (default True).
+            right_align_page_numbers: Right-align page numbers (default True).
+
+        Returns:
+            JSON string with insertion status and current TOC/TOF counts.
+        """
+        return live_tools.word_live_insert_toc(
+            filename, toc_type, caption_label, upper_heading_level,
+            lower_heading_level, position, paragraph_index,
+            use_hyperlinks, include_page_numbers, right_align_page_numbers,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Word Live Manage Style",
+            destructiveHint=True,
+        ),
+    )
+    def word_live_manage_style(
+        filename: Optional[str] = None,
+        action: str = "list",
+        style_name: Optional[str] = None,
+        style_type: str = "paragraph",
+        base_style: Optional[str] = None,
+        next_paragraph_style: Optional[str] = None,
+        font_name: Optional[str] = None,
+        font_size: Optional[float] = None,
+        bold: Optional[bool] = None,
+        italic: Optional[bool] = None,
+        underline: Optional[bool] = None,
+        color_rgb: Optional[str] = None,
+        alignment: Optional[str] = None,
+        line_spacing: Optional[float] = None,
+        line_spacing_rule: Optional[str] = None,
+        space_before: Optional[float] = None,
+        space_after: Optional[float] = None,
+        first_line_indent: Optional[float] = None,
+        left_indent: Optional[float] = None,
+        keep_with_next: Optional[bool] = None,
+        keep_together: Optional[bool] = None,
+        enable_numbering: Optional[bool] = None,
+        number_prefix: Optional[str] = None,
+    ):
+        """[Windows only] Create, read, update, list, or delete Word styles in an open document.
+
+        Supports both built-in Word styles (e.g., "Heading 1", "Heading 2", "Normal", "Caption")
+        and custom paragraph or character styles, including font, paragraph formatting, and
+        optional automatic heading numbering linked via LinkToListTemplate.
+
+        Built-in Word styles cannot be deleted; action="delete" checks style.BuiltIn and safely
+        catches COM errors to return an informative message. All mutating actions ("create",
+        "update", "delete") are wrapped in a single undoable Word record.
+
+        Args:
+            filename: Document name or path (None = active document).
+            action: Operation to perform: "list", "get", "create", "update", or "delete".
+            style_name: Target style name (required for "get", "create", "update", "delete").
+            style_type: Style kind when creating: "paragraph" (default) or "character".
+            base_style: Optional parent style name to inherit from.
+            next_paragraph_style: Optional style name applied to the following paragraph.
+            font_name: Font family name (e.g., "Times New Roman").
+            font_size: Font size in points.
+            bold: Bold flag (True/False).
+            italic: Italic flag (True/False).
+            underline: Underline flag (True/False).
+            color_rgb: Hex RGB color string (e.g., "#000000" or "1F4E79").
+            alignment: Paragraph alignment: "left", "center", "right", or "justify".
+            line_spacing: Line spacing multiplier (e.g., 1.0, 1.15, 1.5, 2.0) or exact/at-least points.
+            line_spacing_rule: Optional rule: "multiple" (default), "exact", or "at_least".
+            space_before: Paragraph space before in points.
+            space_after: Paragraph space after in points.
+            first_line_indent: First-line indentation in points.
+            left_indent: Left indentation in points.
+            keep_with_next: Keep paragraph on the same page as the next paragraph.
+            keep_together: Keep all lines of the paragraph on the same page.
+            enable_numbering: If True (or if number_prefix is set), links an outline ListTemplate
+                to the style via LinkToListTemplate so STYLEREF 1 \\s extracts the chapter number;
+                if False, unlinks list numbering.
+            number_prefix: Optional numbering prefix (e.g., "BAB " on "Heading 1").
+
+        Returns:
+            JSON string with style list, style details, or operation result.
+        """
+        return live_tools.word_live_manage_style(
+            filename, action, style_name, style_type, base_style,
+            next_paragraph_style, font_name, font_size, bold, italic,
+            underline, color_rgb, alignment, line_spacing, line_spacing_rule,
+            space_before, space_after, first_line_indent, left_indent,
+            keep_with_next, keep_together, enable_numbering, number_prefix,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Word Live Manage Images",
+            destructiveHint=True,
+        ),
+    )
+    def word_live_manage_images(
+        filename: Optional[str] = None,
+        action: str = "list",
+        image_index: int = 1,
+        width_cm: Optional[float] = None,
+        height_cm: Optional[float] = None,
+        lock_aspect_ratio: bool = True,
+    ):
+        """[Windows only] List, resize, or delete existing images in an open Word document.
+
+        Manages both inline pictures (doc.InlineShapes) and floating picture shapes
+        (doc.Shapes of picture/linked-picture type) using a unified 1-based index.
+        Mutating actions ("resize", "delete") are wrapped in a single undoable Word record.
+
+        Args:
+            filename: Document name or path (None = active document).
+            action: Operation to perform:
+                - "list": Return each image's 1-based index, kind ("inline"/"floating"),
+                  width and height in points and centimeters, surrounding paragraph text,
+                  and whether an adjacent paragraph already contains a caption.
+                - "resize": Resize the target image by width_cm and/or height_cm.
+                - "delete": Remove the target image from the document.
+            image_index: 1-based image index from action="list" (used by "resize" and "delete").
+            width_cm: Target width in centimeters for action="resize".
+            height_cm: Target height in centimeters for action="resize".
+            lock_aspect_ratio: Preserve original aspect ratio when resizing (default True).
+
+        Returns:
+            JSON string with image metadata list or resize/delete confirmation.
+        """
+        return live_tools.word_live_manage_images(
+            filename, action, image_index, width_cm, height_cm, lock_aspect_ratio,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Word Live Manage Footnotes",
+            destructiveHint=True,
+        ),
+    )
+    def word_live_manage_footnotes(
+        filename: Optional[str] = None,
+        action: str = "list",
+        footnote_index: Optional[int] = None,
+        text: Optional[str] = None,
+        paragraph_index: Optional[int] = None,
+        target_text: Optional[str] = None,
+    ):
+        """[Windows only] List, add, update, or delete footnotes in an open Word document.
+
+        Operates on doc.Footnotes in real time. For action="add", attaches the footnote
+        after target_text (if provided), at the end of paragraph_index (if provided), or at
+        the active cursor selection. Mutating actions ("add", "update", "delete") are
+        wrapped in a single undoable Word record.
+
+        Args:
+            filename: Document name or path (None = active document).
+            action: Operation to perform: "list", "add", "update", or "delete".
+            footnote_index: 1-based footnote index in doc.Footnotes (required for "update" and "delete").
+            text: Footnote text content (required for "add" and "update").
+            paragraph_index: Optional 1-based paragraph index to anchor a new footnote (or scope target_text).
+            target_text: Optional text in the document to locate and attach the new footnote after.
+
+        Returns:
+            JSON string with footnote list or add/update/delete status.
+        """
+        return live_tools.word_live_manage_footnotes(
+            filename, action, footnote_index, text, paragraph_index, target_text,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Word Live Manage Hyperlinks",
+            destructiveHint=True,
+        ),
+    )
+    def word_live_manage_hyperlinks(
+        filename: Optional[str] = None,
+        action: str = "list",
+        hyperlink_index: Optional[int] = None,
+        address: Optional[str] = None,
+        sub_address: Optional[str] = None,
+        text_to_display: Optional[str] = None,
+        screen_tip: Optional[str] = None,
+        paragraph_index: Optional[int] = None,
+        target_text: Optional[str] = None,
+    ):
+        """[Windows only] List, add, update, or delete hyperlinks in an open Word document.
+
+        Operates on doc.Hyperlinks in real time for both external URLs/files (address)
+        and internal bookmarks or headings (sub_address). Mutating actions ("add",
+        "update", "delete") are wrapped in a single undoable Word record.
+
+        Args:
+            filename: Document name or path (None = active document).
+            action: Operation to perform: "list", "add", "update", or "delete".
+            hyperlink_index: 1-based hyperlink index in doc.Hyperlinks (required for "update" and "delete").
+            address: External URL or file path (e.g., "https://example.com").
+            sub_address: Internal bookmark or heading target name.
+            text_to_display: Visible hyperlink text (defaults to target_text or address/sub_address on "add").
+            screen_tip: Optional hover tooltip text.
+            paragraph_index: Optional 1-based paragraph index to insert the hyperlink (or scope target_text).
+            target_text: Optional existing document text to convert into a hyperlink on "add".
+
+        Returns:
+            JSON string with hyperlink list or add/update/delete status.
+        """
+        return live_tools.word_live_manage_hyperlinks(
+            filename, action, hyperlink_index, address, sub_address,
+            text_to_display, screen_tip, paragraph_index, target_text,
+        )
 
     @mcp.tool(
         annotations=ToolAnnotations(
