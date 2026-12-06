@@ -8,10 +8,10 @@ import json
 import os
 import re
 import sys
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from word_document_server.defaults import DEFAULT_AUTHOR
-from word_document_server.core.word_com import describe_error, set_author, restore_author
+from word_document_server.core.word_com import describe_error, format_error_json, set_author, restore_author
 # macOS JXA dispatch
 _MAC_AVAILABLE = __import__('sys').platform == 'darwin'
 
@@ -166,13 +166,19 @@ async def word_live_format_text(
     page_break_before: bool = None,
     preserve_direct_formatting: bool = False,
     track_changes: bool = False,
+    operations: Optional[List[Dict[str, Any]]] = None,
+    suppress_screen_update: bool = True,
 ) -> str:
     """[Requires Word open — Windows or macOS] Format text in an open Word document: font, color, highlight, style, alignment, page breaks.
     Use this tool for any visual/formatting change that does NOT alter the text content itself.
 
-    Two addressing modes (provide one):
+    Supports single-range mode and high-throughput batch mode (`operations` list executed
+    in a single undo record with optional `app.ScreenUpdating = False`).
+
+    Addressing modes (provide one in single mode, or per item in `operations`):
     - start/end: Character positions (from word_live_find_text or word_live_get_page_text).
     - start_paragraph/end_paragraph: 1-indexed paragraph range (from word_live_get_text etc.).
+    - find_text (in `operations`): Search text (`match_case` optional, `find_all` default True).
 
     Args:
         filename: Document name or path (None = active document).
@@ -187,20 +193,16 @@ async def word_live_format_text(
         font_name: Font family (e.g., "Arial", "Times New Roman").
         font_size: Font size in points (e.g., 12).
         font_color: Text color as "#RRGGBB" hex (e.g., "#FF0000" for red).
-        highlight_color: Text highlight background color index.
-            0 = remove highlight, 1 = black, 2 = blue, 3 = turquoise,
-            4 = bright green, 5 = pink, 6 = red, 7 = yellow,
-            8 = white, 9 = dark blue, 10 = teal, 11 = green,
-            12 = violet, 13 = dark red, 14 = dark yellow, 15 = gray, 16 = light gray.
-            Common: 7=yellow (add), 0=none (remove).
+        highlight_color: Text highlight background color index (0=remove, 7=yellow, etc.).
         style_name: Apply a named Word style (e.g., "Heading 1", "Normal").
-        paragraph_alignment: Paragraph alignment — "left" (0), "center" (1), "right" (2), "justify" (3).
-            Applies to ALL paragraphs in the selected range.
+        paragraph_alignment: Paragraph alignment — "left", "center", "right", or "justify".
         page_break_before: Set or clear PageBreakBefore on paragraphs in range (True/False).
-        preserve_direct_formatting: When True and style_name is set, saves font/size/bold/italic/
-            alignment/spacing before applying the style and restores them after. Useful for changing
-            a paragraph's style (e.g., Heading 5 → Normal) without losing its visual formatting.
+        preserve_direct_formatting: Preserve font/paragraph formatting when changing style_name.
         track_changes: Track formatting changes as revisions.
+        operations: Optional list of formatting operation dicts for batch execution (Windows).
+            Each dict accepts target (`start`/`end`, `start_paragraph`/`end_paragraph`, or
+            `find_text` + optional `match_case`) and any format properties above.
+        suppress_screen_update: Temporarily disable `app.ScreenUpdating` during batch execution (default True).
 
     Returns:
         JSON with result info.
@@ -218,7 +220,152 @@ async def word_live_format_text(
         app = get_word_app()
         doc = find_document(app, filename)
 
-        # Resolve addressing mode
+        align_map = {"left": 0, "center": 1, "right": 2, "justify": 3}
+
+        def _apply_format_to_range(rng, op: Dict[str, Any]) -> Optional[str]:
+            op_style = op.get("style_name")
+            op_preserve = bool(op.get("preserve_direct_formatting", False))
+            saved_formats = []
+            if op_preserve and op_style is not None:
+                for para in rng.Paragraphs:
+                    pr = para.Range
+                    pf = para.Format
+                    saved_formats.append({
+                        "para": para,
+                        "font_name": str(pr.Font.Name) if pr.Font.Name and pr.Font.Name != 9999999 else None,
+                        "font_size": pr.Font.Size if pr.Font.Size and pr.Font.Size != 9999999 else None,
+                        "bold": pr.Font.Bold if pr.Font.Bold != 9999999 else None,
+                        "italic": pr.Font.Italic if pr.Font.Italic != 9999999 else None,
+                        "strikethrough": pr.Font.StrikeThrough if pr.Font.StrikeThrough != 9999999 else None,
+                        "alignment": pf.Alignment,
+                        "space_before": pf.SpaceBefore,
+                        "space_after": pf.SpaceAfter,
+                        "line_spacing": pf.LineSpacing,
+                        "line_spacing_rule": pf.LineSpacingRule,
+                    })
+
+            if op.get("bold") is not None:
+                rng.Font.Bold = op["bold"]
+            if op.get("italic") is not None:
+                rng.Font.Italic = op["italic"]
+            if op.get("underline") is not None:
+                rng.Font.Underline = 1 if op["underline"] else 0
+            if op.get("strikethrough") is not None:
+                rng.Font.StrikeThrough = op["strikethrough"]
+            if op.get("font_name") is not None:
+                rng.Font.Name = op["font_name"]
+            if op.get("font_size") is not None:
+                rng.Font.Size = op["font_size"]
+            if op.get("font_color") is not None:
+                c = op["font_color"].lstrip("#")
+                r, g, b = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+                rng.Font.Color = r + (g << 8) + (b << 16)
+            if op.get("highlight_color") is not None:
+                rng.HighlightColorIndex = op["highlight_color"]
+            if op_style is not None:
+                if op_preserve:
+                    for sf in saved_formats:
+                        p = sf["para"]
+                        p.Style = doc.Styles(op_style)
+                        pr = p.Range
+                        pf = p.Format
+                        if sf["font_name"] is not None:
+                            pr.Font.Name = sf["font_name"]
+                        if sf["font_size"] is not None:
+                            pr.Font.Size = sf["font_size"]
+                        if sf["bold"] is not None:
+                            pr.Font.Bold = sf["bold"]
+                        if sf["italic"] is not None:
+                            pr.Font.Italic = sf["italic"]
+                        if sf["strikethrough"] is not None:
+                            pr.Font.StrikeThrough = sf["strikethrough"]
+                        pf.Alignment = sf["alignment"]
+                        pf.SpaceBefore = sf["space_before"]
+                        pf.SpaceAfter = sf["space_after"]
+                        pf.LineSpacingRule = sf["line_spacing_rule"]
+                        pf.LineSpacing = sf["line_spacing"]
+                else:
+                    rng.Style = op_style
+            op_align = op.get("paragraph_alignment")
+            if op_align is not None:
+                al = align_map.get(op_align.lower())
+                if al is None:
+                    return f"Invalid alignment: {op_align}. Use: left, center, right, justify"
+                for para in rng.Paragraphs:
+                    para.Format.Alignment = al
+            if op.get("page_break_before") is not None:
+                for para in rng.Paragraphs:
+                    para.Format.PageBreakBefore = op["page_break_before"]
+            return None
+
+        if operations is not None:
+            if not isinstance(operations, list) or not operations:
+                return json.dumps({"error": "operations must be a non-empty list of dicts"})
+            ranges_formatted = 0
+            with undo_record(app, "MCP: Batch Format Text", doc):
+                prev_tracking = doc.TrackRevisions
+                prev_author = None
+                if track_changes:
+                    doc.TrackRevisions = True
+                    prev_author = set_author(app, DEFAULT_AUTHOR)
+                if suppress_screen_update:
+                    app.ScreenUpdating = False
+                try:
+                    total_paras = doc.Paragraphs.Count
+                    for idx, op in enumerate(operations):
+                        op_sp = op.get("start_paragraph")
+                        op_ep = op.get("end_paragraph")
+                        op_s = op.get("start")
+                        op_e = op.get("end")
+                        op_find = op.get("find_text")
+                        if op_sp is not None:
+                            if op_ep is None:
+                                op_ep = op_sp
+                            if op_sp < 1 or op_ep > total_paras:
+                                return json.dumps({"error": f"operations[{idx}] paragraph range {op_sp}-{op_ep} out of bounds (1-{total_paras})"})
+                            target_rng = doc.Range(doc.Paragraphs(op_sp).Range.Start, doc.Paragraphs(op_ep).Range.End)
+                            err = _apply_format_to_range(target_rng, op)
+                            if err:
+                                return json.dumps({"error": err})
+                            ranges_formatted += 1
+                        elif op_s is not None and op_e is not None:
+                            err = _apply_format_to_range(doc.Range(op_s, op_e), op)
+                            if err:
+                                return json.dumps({"error": err})
+                            ranges_formatted += 1
+                        elif op_find:
+                            sr = doc.Content.Duplicate
+                            sr.Find.ClearFormatting()
+                            find_all = op.get("find_all", True)
+                            match_case = bool(op.get("match_case", False))
+                            while sr.Find.Execute(FindText=op_find, MatchCase=match_case, Forward=True, Wrap=0):
+                                if sr.Start == sr.End:
+                                    break
+                                err = _apply_format_to_range(sr.Duplicate, op)
+                                if err:
+                                    return json.dumps({"error": err})
+                                ranges_formatted += 1
+                                if not find_all:
+                                    break
+                                sr.Collapse(0)
+                        else:
+                            return json.dumps({"error": f"operations[{idx}] must specify start/end, start_paragraph/end_paragraph, or find_text"})
+                finally:
+                    if suppress_screen_update:
+                        app.ScreenUpdating = True
+                    if track_changes:
+                        doc.TrackRevisions = prev_tracking
+                        restore_author(app, prev_author)
+
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "operations_executed": len(operations),
+                "ranges_formatted": ranges_formatted,
+                "tracked": track_changes,
+            })
+
+        # Resolve addressing mode (single-range)
         if start_paragraph is not None:
             if end_paragraph is None:
                 end_paragraph = start_paragraph
@@ -239,6 +386,16 @@ async def word_live_format_text(
                 {"error": "Provide start/end character positions OR start_paragraph/end_paragraph"}
             )
 
+        single_op = {
+            "bold": bold, "italic": italic, "underline": underline,
+            "strikethrough": strikethrough, "font_name": font_name,
+            "font_size": font_size, "font_color": font_color,
+            "highlight_color": highlight_color, "style_name": style_name,
+            "paragraph_alignment": paragraph_alignment,
+            "page_break_before": page_break_before,
+            "preserve_direct_formatting": preserve_direct_formatting,
+        }
+
         with undo_record(app, "MCP: Format Text", doc):
             prev_tracking = doc.TrackRevisions
             prev_author = None
@@ -247,79 +404,9 @@ async def word_live_format_text(
                 prev_author = set_author(app, DEFAULT_AUTHOR)
 
             try:
-                # Save direct formatting before style change if requested
-                saved_formats = []
-                if preserve_direct_formatting and style_name is not None:
-                    for para in rng.Paragraphs:
-                        pr = para.Range
-                        pf = para.Format
-                        saved_formats.append({
-                            "para": para,
-                            "font_name": str(pr.Font.Name) if pr.Font.Name and pr.Font.Name != 9999999 else None,
-                            "font_size": pr.Font.Size if pr.Font.Size and pr.Font.Size != 9999999 else None,
-                            "bold": pr.Font.Bold if pr.Font.Bold != 9999999 else None,
-                            "italic": pr.Font.Italic if pr.Font.Italic != 9999999 else None,
-                            "strikethrough": pr.Font.StrikeThrough if pr.Font.StrikeThrough != 9999999 else None,
-                            "alignment": pf.Alignment,
-                            "space_before": pf.SpaceBefore,
-                            "space_after": pf.SpaceAfter,
-                            "line_spacing": pf.LineSpacing,
-                            "line_spacing_rule": pf.LineSpacingRule,
-                        })
-
-                if bold is not None:
-                    rng.Font.Bold = bold
-                if italic is not None:
-                    rng.Font.Italic = italic
-                if underline is not None:
-                    rng.Font.Underline = 1 if underline else 0
-                if strikethrough is not None:
-                    rng.Font.StrikeThrough = strikethrough
-                if font_name is not None:
-                    rng.Font.Name = font_name
-                if font_size is not None:
-                    rng.Font.Size = font_size
-                if font_color is not None:
-                    c = font_color.lstrip("#")
-                    r, g, b = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
-                    rng.Font.Color = r + (g << 8) + (b << 16)
-                if highlight_color is not None:
-                    rng.HighlightColorIndex = highlight_color
-                if style_name is not None:
-                    if preserve_direct_formatting:
-                        # Apply style per-paragraph and restore formatting
-                        for sf in saved_formats:
-                            p = sf["para"]
-                            p.Style = doc.Styles(style_name)
-                            pr = p.Range
-                            pf = p.Format
-                            if sf["font_name"] is not None:
-                                pr.Font.Name = sf["font_name"]
-                            if sf["font_size"] is not None:
-                                pr.Font.Size = sf["font_size"]
-                            if sf["bold"] is not None:
-                                pr.Font.Bold = sf["bold"]
-                            if sf["italic"] is not None:
-                                pr.Font.Italic = sf["italic"]
-                            if sf["strikethrough"] is not None:
-                                pr.Font.StrikeThrough = sf["strikethrough"]
-                            pf.Alignment = sf["alignment"]
-                            pf.SpaceBefore = sf["space_before"]
-                            pf.SpaceAfter = sf["space_after"]
-                            pf.LineSpacingRule = sf["line_spacing_rule"]
-                            pf.LineSpacing = sf["line_spacing"]
-                    else:
-                        rng.Style = style_name
-                if paragraph_alignment is not None:
-                    align_map = {"left": 0, "center": 1, "right": 2, "justify": 3}
-                    al = align_map.get(paragraph_alignment.lower())
-                    if al is None:
-                        return json.dumps({"error": f"Invalid alignment: {paragraph_alignment}. Use: left, center, right, justify"})
-                    for para in rng.Paragraphs:
-                        para.Format.Alignment = al
-                if page_break_before is not None:
-                    for para in rng.Paragraphs:
-                        para.Format.PageBreakBefore = page_break_before
+                err = _apply_format_to_range(rng, single_op)
+                if err:
+                    return json.dumps({"error": err})
             finally:
                 if track_changes:
                     doc.TrackRevisions = prev_tracking
@@ -340,7 +427,7 @@ async def word_live_format_text(
         )
 
     except Exception as e:
-        return json.dumps({"error": describe_error(e)})
+        return format_error_json(e, context="word_live_format_text")
 
 
 async def word_live_apply_list(
@@ -365,7 +452,7 @@ async def word_live_apply_list(
         filename: Document name or path (None = active document).
         start_paragraph: First paragraph to format (1-indexed, required).
         end_paragraph: Last paragraph to format (1-indexed, defaults to start_paragraph).
-        list_type: "bullet", "number", or "multilevel" (outline numbered).
+        list_type: "bullet", "number", "outline", or "multilevel" (outline numbered).
         level: Indentation level (0 = first level, 1 = second level, etc.).
             For multilevel, this sets the default list level for all paragraphs.
             Use level_map instead for per-paragraph level control.
@@ -413,6 +500,9 @@ async def word_live_apply_list(
 
     if start_paragraph is None:
         return json.dumps({"error": "start_paragraph is required (1-indexed)"})
+
+    if level < 0 or level > 8:
+        return json.dumps({"error": f"level must be between 0 and 8, got {level}"})
 
     if end_paragraph is None:
         end_paragraph = start_paragraph
@@ -492,21 +582,34 @@ async def word_live_apply_list(
                         target_lvl = lm.get(i, default_lvl)
                         if target_lvl != 1:
                             doc.Paragraphs(i).Range.ListFormat.ListLevelNumber = target_lvl
-                else:
-                    # bullet or number (original logic)
-                    gallery_map = {"bullet": 1, "number": 2}
-                    gallery_idx = gallery_map.get(list_type, 1)
-                    template = doc.Application.ListGalleries(gallery_idx).ListTemplates(1)
+                elif list_type == "outline":
+                    target_level = level + 1
+                    lt = app.ListGalleries(3).ListTemplates(1)
                     for i in range(start_paragraph, end_paragraph + 1):
                         para = doc.Paragraphs(i)
                         should_continue = (i > start_paragraph) or continue_previous
                         para.Range.ListFormat.ApplyListTemplateWithLevel(
-                            ListTemplate=template,
+                            ListTemplate=lt,
                             ContinuePreviousList=should_continue,
-                            DefaultListBehavior=1,
+                            ApplyTo=0,
+                            DefaultListBehavior=2,
+                            ApplyLevel=target_level,
                         )
-                        if level > 0:
-                            para.Range.ListFormat.ListLevelNumber = level + 1
+                        formatted += 1
+                else:
+                    # bullet or number
+                    lt = app.ListGalleries(1 if list_type == "bullet" else 2).ListTemplates(1)
+                    for i in range(start_paragraph, end_paragraph + 1):
+                        para = doc.Paragraphs(i)
+                        should_continue = (i > start_paragraph) or continue_previous
+                        para.Range.ListFormat.ApplyListTemplate(
+                            ListTemplate=lt,
+                            ContinuePreviousList=should_continue,
+                            ApplyTo=0,
+                            DefaultListBehavior=2,
+                        )
+                        for _ in range(level):
+                            para.Range.ListFormat.ListIndent()
                         formatted += 1
             finally:
                 if track_changes:
@@ -525,7 +628,7 @@ async def word_live_apply_list(
         })
 
     except Exception as e:
-        return json.dumps({"error": describe_error(e)})
+        return format_error_json(e, context="word_live_apply_list")
 
 
 async def word_live_setup_heading_numbering(
@@ -1160,20 +1263,23 @@ async def word_live_insert_paragraphs(
     position: str = "after",
     style: str = None,
     track_changes: bool = False,
+    index_base: int = 1,
 ) -> str:
     """[Windows only] Insert one or more paragraphs near a target paragraph in an open Word document.
 
-    Targets by text match or paragraph index (0-based, matching word_live_get_text output).
-    Inserts all paragraphs in a single undo record.
+    Targets by text match or 1-based paragraph index (default index_base=1, matching all other
+    word_live_* tools; pass index_base=0 for legacy 0-based indexing). Inserts all paragraphs
+    in forward input order inside a single undo record.
 
     Args:
         filename: Document name or path (None = active document).
         paragraphs: List of paragraph texts to insert. Each string becomes one Word paragraph.
         target_text: Text to search for (first matching paragraph). Mutually exclusive with target_paragraph_index.
-        target_paragraph_index: 0-based paragraph index (as returned by word_live_get_text).
+        target_paragraph_index: 1-based paragraph index by default (or 0-based when index_base=0).
         position: 'before' or 'after' the target paragraph (default 'after').
         style: Style name for inserted paragraphs. None = "Normal" (avoids inheriting heading styles).
         track_changes: Track insertions as revisions.
+        index_base: Index base for target_paragraph_index: 1 (default) or 0 (legacy compatibility).
 
     Returns:
         JSON with result info including count of paragraphs inserted.
@@ -1196,6 +1302,9 @@ async def word_live_insert_paragraphs(
     if position not in ("before", "after"):
         return json.dumps({"error": f"position must be 'before' or 'after', got '{position}'"})
 
+    if index_base not in (0, 1):
+        return json.dumps({"error": f"index_base must be 0 or 1, got '{index_base}'"})
+
     # Same control-byte guard as insert_text (\x07 etc. corrupt the document).
     from word_document_server.utils.text_safety import reject_control_chars
     try:
@@ -1216,11 +1325,11 @@ async def word_live_insert_paragraphs(
         target_para = None
 
         if target_paragraph_index is not None:
-            com_index = target_paragraph_index + 1  # 0-based API → 1-based COM
+            com_index = target_paragraph_index if index_base == 1 else target_paragraph_index + 1
             if com_index < 1 or com_index > total_paras:
+                valid_range = f"1-{total_paras}" if index_base == 1 else f"0-{total_paras - 1}"
                 return json.dumps({
-                    "error": f"target_paragraph_index {target_paragraph_index} out of range "
-                    f"(0-{total_paras - 1})"
+                    "error": f"target_paragraph_index {target_paragraph_index} out of range ({valid_range})"
                 })
             target_para = doc.Paragraphs(com_index)
         else:
@@ -1257,10 +1366,10 @@ async def word_live_insert_paragraphs(
                             pass
                         rng.Collapse(0)  # wdCollapseEnd
                         inserted += 1
-                else:  # "before"
-                    for para_text in reversed(paragraphs):
-                        rng = target_para.Range.Duplicate
-                        rng.Collapse(1)  # wdCollapseStart
+                else:  # "before" — insert in forward order using advancing insertion offset
+                    ins_pos = target_para.Range.Start
+                    for para_text in paragraphs:
+                        rng = doc.Range(ins_pos, ins_pos)
                         rng.InsertParagraphBefore()
                         rng.Collapse(1)  # wdCollapseStart
                         rng.InsertAfter(para_text)
@@ -1268,6 +1377,7 @@ async def word_live_insert_paragraphs(
                             rng.Style = resolved_style
                         except Exception:
                             pass
+                        ins_pos = rng.Paragraphs(1).Range.End
                         inserted += 1
             finally:
                 doc.TrackRevisions = prev_tracking
@@ -1284,7 +1394,7 @@ async def word_live_insert_paragraphs(
         }, ensure_ascii=False)
 
     except Exception as e:
-        return json.dumps({"error": describe_error(e)})
+        return format_error_json(e, context="word_live_insert_paragraphs")
 
 
 async def word_live_add_table(
@@ -1445,10 +1555,16 @@ async def word_live_format_table(
     table_alignment: str = None,
     cell_shading: list = None,
     autofit: str = None,
+    repeat_header_rows: Optional[List[int]] = None,
+    allow_row_break_across_pages: Optional[bool] = None,
+    cell_vertical_alignment: Optional[str] = None,
+    cell_padding_pt: Optional[Dict[str, float]] = None,
+    borders: Optional[Dict[str, Any]] = None,
 ) -> str:
     """[Windows only] Format a table in an open Word document via COM.
 
-    Supports border removal, cell formatting, column sizing, and table alignment.
+    Supports border removal/per-side control, repeating header rows, row page-break control,
+    cell vertical alignment, cell padding, cell formatting, column sizing, and table alignment.
     Use table_index=-1 for the last table, 1 for the first, etc.
 
     Args:
@@ -1457,16 +1573,18 @@ async def word_live_format_table(
         border_style: Border style for all edges: "none", "single", "double", "dotted",
             "dashed", "thick". "none" removes all borders.
         cell_bold: List of [row, col, bold] entries (1-indexed) to set bold on cell text.
-            Example: [[1, 1, true], [1, 2, true]] bolds row 1 cells.
-        cell_alignment: List of [row, col, alignment] entries. alignment: "left", "center",
-            "right", "justify". Row 0 = all rows, Col 0 = all cols.
+        cell_alignment: List of [row, col, alignment] entries ("left", "center", "right", "justify").
+            Row 0 = all rows, Col 0 = all cols.
         column_widths: List of column widths in points (1-indexed order).
-            Example: [200, 200] sets col 1 to 200pt, col 2 to 200pt.
         table_alignment: Table alignment on page: "left", "center", "right".
         cell_shading: List of [row, col, color_hex] entries. color_hex as "#RRGGBB".
-            Row 0 = all rows. Example: [[1, 0, "#DDDDDD"]] shades entire row 1.
-        autofit: "window" (fit to page width), "content" (fit to cell content),
-            "fixed" (fixed column widths).
+        autofit: "window", "content", or "fixed".
+        repeat_header_rows: Optional list of 1-based row indices to mark HeadingFormat=True.
+        allow_row_break_across_pages: Allow/prevent table rows splitting across pages (True/False).
+        cell_vertical_alignment: Vertical alignment for all cells: "top", "center", or "bottom".
+        cell_padding_pt: Dict of padding in points with optional keys "top", "bottom", "left", "right".
+        borders: Dict of per-side borders (`top`, `bottom`, `left`, `right`, `inside_h`, `inside_v`)
+            mapped to True (single), False (none), or a border style name.
 
     Returns:
         JSON with result info.
@@ -1600,6 +1718,64 @@ async def word_live_format_table(
                             shade_cell(r, c)
                 actions.append(f"cell_shading={len(cell_shading)} entries")
 
+            # --- Per-side borders ---
+            if borders is not None:
+                SIDE_IDS = {
+                    "top": -1, "left": -2, "bottom": -3, "right": -4,
+                    "inside_h": -5, "inside_v": -6,
+                }
+                for side, spec in borders.items():
+                    bid = SIDE_IDS.get(side.lower())
+                    if bid is None:
+                        continue
+                    if isinstance(spec, bool):
+                        ls = 1 if spec else 0
+                    else:
+                        ls = BORDER_STYLES.get(str(spec).lower(), 1)
+                    try:
+                        tbl.Borders(bid).LineStyle = ls
+                    except Exception:
+                        pass
+                actions.append(f"borders_sides={list(borders.keys())}")
+
+            # --- Repeat header rows ---
+            if repeat_header_rows is not None:
+                for r_idx in repeat_header_rows:
+                    if 1 <= int(r_idx) <= tbl.Rows.Count:
+                        tbl.Rows(int(r_idx)).HeadingFormat = -1
+                actions.append(f"repeat_header_rows={repeat_header_rows}")
+
+            # --- Allow row break across pages ---
+            if allow_row_break_across_pages is not None:
+                val = -1 if allow_row_break_across_pages else 0
+                try:
+                    tbl.Rows.AllowBreakAcrossPages = val
+                except Exception:
+                    for r_idx in range(1, tbl.Rows.Count + 1):
+                        tbl.Rows(r_idx).AllowBreakAcrossPages = val
+                actions.append(f"allow_row_break_across_pages={bool(allow_row_break_across_pages)}")
+
+            # --- Cell vertical alignment ---
+            if cell_vertical_alignment is not None:
+                VALIGN = {"top": 0, "center": 1, "bottom": 3}  # wdCellAlignVerticalTop/Center/Bottom
+                va = VALIGN.get(cell_vertical_alignment.lower())
+                if va is None:
+                    return json.dumps({"error": f"Invalid cell_vertical_alignment '{cell_vertical_alignment}'. Use: top, center, bottom"})
+                tbl.Range.Cells.VerticalAlignment = va
+                actions.append(f"cell_vertical_alignment={cell_vertical_alignment}")
+
+            # --- Cell padding (pt) ---
+            if cell_padding_pt is not None:
+                pad_attrs = {
+                    "top": "TopPadding", "bottom": "BottomPadding",
+                    "left": "LeftPadding", "right": "RightPadding",
+                }
+                for k, v in cell_padding_pt.items():
+                    attr = pad_attrs.get(k.lower())
+                    if attr and v is not None:
+                        setattr(tbl, attr, float(v))
+                actions.append(f"cell_padding_pt={cell_padding_pt}")
+
         return json.dumps(
             {
                 "success": True,
@@ -1612,7 +1788,7 @@ async def word_live_format_table(
         )
 
     except Exception as e:
-        return json.dumps({"error": describe_error(e)})
+        return format_error_json(e, context="word_live_format_table")
 
 
 async def word_live_delete_text(
@@ -1712,20 +1888,29 @@ async def word_live_modify_table(
     accept_revisions: bool = False,
     track_changes: bool = False,
     scrub_orphans: bool = True,
+    image_path: Optional[str] = None,
+    width_cm: Optional[float] = None,
+    height_cm: Optional[float] = None,
+    alignment: Optional[str] = None,
+    nested_rows: Optional[int] = None,
+    nested_cols: Optional[int] = None,
+    data: Optional[list] = None,
 ) -> str:
     """[Requires Word open — Windows or macOS] Modify a table in an open Word document.
 
     Operations: get_info, set_cell, set_row, set_range, add_column, delete_column,
-    add_row, delete_row, merge_cells, autofit, delete_table.
+    add_row, delete_row, merge_cells, autofit, delete_table, insert_image_in_cell,
+    add_nested_table.
     All row/col indices are 1-based (Word COM standard).
 
     Args:
         filename: Document name or path (None = active document).
         table_index: 1-based table index (default 1).
         operation: One of: get_info, set_cell, set_row, set_range, add_column,
-            delete_column, add_row, delete_row, merge_cells, autofit, delete_table.
-        row: Row index for set_cell, set_row, delete_row.
-        col: Column index for set_cell, delete_column.
+            delete_column, add_row, delete_row, merge_cells, autofit, delete_table,
+            insert_image_in_cell, add_nested_table.
+        row: Row index for set_cell, set_row, delete_row, insert_image_in_cell, add_nested_table.
+        col: Column index for set_cell, delete_column, insert_image_in_cell, add_nested_table.
         text: Text for set_cell.
         before_row: Insert row before this index (add_row). None = append at end.
         before_col: Insert column before this index (add_column). None = append at end.
@@ -1737,11 +1922,16 @@ async def word_live_modify_table(
         end_row: End row for merge_cells.
         end_col: End column for merge_cells.
         autofit_mode: 'content', 'window', or 'fixed' (autofit operation).
-        accept_revisions: For set_cell/set_row/set_range — accept tracked changes before writing
-            (prevents layered text from old revisions persisting underneath new content).
+        accept_revisions: For set_cell/set_row/set_range — accept tracked changes before writing.
         track_changes: Track modifications as revisions.
-        scrub_orphans: For delete_table — scan the deletion site for orphan
-            cell-separator (\\x07) bytes and remove them. Default True.
+        scrub_orphans: For delete_table — scrub orphan \\x07 separators (default True).
+        image_path: Image file path for operation='insert_image_in_cell'.
+        width_cm: Optional image width in cm for 'insert_image_in_cell'.
+        height_cm: Optional image height in cm for 'insert_image_in_cell'.
+        alignment: Optional cell paragraph alignment ('left', 'center', 'right', 'justify') for 'insert_image_in_cell'.
+        nested_rows: Row count for operation='add_nested_table'.
+        nested_cols: Column count for operation='add_nested_table'.
+        data: Optional 2D cell data list for operation='add_nested_table'.
 
     Returns:
         JSON with operation result.
@@ -1848,10 +2038,57 @@ async def word_live_modify_table(
                 elif op == "delete_table":
                     result = table_com.delete_table(table, scrub_orphans=scrub_orphans)
 
+                elif op == "insert_image_in_cell":
+                    if row is None or col is None or not image_path:
+                        return json.dumps({"error": "insert_image_in_cell requires row, col, and image_path"})
+                    if not (1 <= row <= table.Rows.Count and 1 <= col <= table.Columns.Count):
+                        return json.dumps({"error": f"Cell ({row}, {col}) out of bounds"})
+                    abs_img = os.path.abspath(image_path)
+                    if not os.path.isfile(abs_img):
+                        return json.dumps({"error": f"Image file not found: {abs_img}"})
+                    cell = table.Cell(row, col)
+                    cell_rng = cell.Range
+                    cell_rng.Collapse(1)
+                    ishp = cell_rng.InlineShapes.AddPicture(FileName=abs_img, LinkToFile=False, SaveWithDocument=True)
+                    if width_cm is not None or height_cm is not None:
+                        if width_cm is None or height_cm is None:
+                            ishp.LockAspectRatio = -1
+                        else:
+                            ishp.LockAspectRatio = 0
+                        if width_cm is not None:
+                            ishp.Width = float(width_cm) * _PT_PER_CM
+                        if height_cm is not None:
+                            ishp.Height = float(height_cm) * _PT_PER_CM
+                    if alignment is not None:
+                        cell.Range.ParagraphFormat.Alignment = {"left": 0, "center": 1, "right": 2, "justify": 3}.get(alignment.lower(), 0)
+                    result = {"row": row, "col": col, "image_path": abs_img}
+
+                elif op == "add_nested_table":
+                    if row is None or col is None or not nested_rows or not nested_cols:
+                        return json.dumps({"error": "add_nested_table requires row, col, nested_rows, and nested_cols"})
+                    if not (1 <= row <= table.Rows.Count and 1 <= col <= table.Columns.Count):
+                        return json.dumps({"error": f"Cell ({row}, {col}) out of bounds"})
+                    if int(nested_rows) < 1 or int(nested_cols) < 1:
+                        return json.dumps({"error": "nested_rows and nested_cols must be >= 1"})
+                    cell_rng = table.Cell(row, col).Range
+                    cell_rng.Collapse(1)
+                    nested = doc.Tables.Add(cell_rng, int(nested_rows), int(nested_cols))
+                    if data:
+                        for ri, rdata in enumerate(data):
+                            if ri >= int(nested_rows):
+                                break
+                            for ci, val in enumerate(rdata):
+                                if ci >= int(nested_cols):
+                                    break
+                                if val is not None:
+                                    nested.Cell(ri + 1, ci + 1).Range.Text = str(val)
+                    result = {"row": row, "col": col, "nested_rows": int(nested_rows), "nested_cols": int(nested_cols)}
+
                 else:
                     return json.dumps({
                         "error": f"Unknown operation '{op}'. Use: get_info, set_cell, set_row, set_range, "
-                        "add_column, delete_column, add_row, delete_row, merge_cells, autofit, delete_table"
+                        "add_column, delete_column, add_row, delete_row, merge_cells, autofit, delete_table, "
+                        "insert_image_in_cell, add_nested_table"
                     })
             finally:
                 if track_changes:
@@ -3670,3 +3907,107 @@ async def word_live_manage_hyperlinks(
 
     except Exception as e:
         return json.dumps({"error": describe_error(e)})
+
+
+async def word_live_manage_shapes(
+    filename: Optional[str] = None,
+    action: str = "list",
+    shape_index: Optional[int] = None,
+    shape_indices: Optional[List[int]] = None,
+) -> str:
+    """[Windows only] List, extract text from, or delete floating shapes/textboxes in an open Word document."""
+    if _MAC_AVAILABLE:
+        return json.dumps({"error": "word_live_manage_shapes is not yet implemented on macOS"})
+    if sys.platform != "win32":
+        return json.dumps({"error": "Live editing is only available on Windows"})
+
+    act = (action or "list").lower()
+    if act not in ("list", "extract_text", "delete"):
+        return json.dumps({"error": f"Invalid action '{action}'. Use: list, extract_text, delete"})
+
+    try:
+        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+        total_shapes = doc.Shapes.Count
+
+        def _shape_text(shp) -> str:
+            try:
+                if shp.TextFrame.HasText:
+                    return shp.TextFrame.TextRange.Text.strip()
+            except Exception:
+                pass
+            return ""
+
+        if act == "list":
+            items = []
+            for i in range(1, total_shapes + 1):
+                shp = doc.Shapes(i)
+                txt = _shape_text(shp)
+                items.append({
+                    "index": i,
+                    "name": getattr(shp, "Name", ""),
+                    "type": getattr(shp, "Type", None),
+                    "has_text": bool(txt),
+                    "text_preview": txt[:100],
+                    "left_pt": round(float(getattr(shp, "Left", 0.0)), 2),
+                    "top_pt": round(float(getattr(shp, "Top", 0.0)), 2),
+                    "width_pt": round(float(getattr(shp, "Width", 0.0)), 2),
+                    "height_pt": round(float(getattr(shp, "Height", 0.0)), 2),
+                })
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "shapes": items,
+                "count": len(items),
+            }, ensure_ascii=False)
+
+        if act == "extract_text":
+            if shape_index is not None:
+                if shape_index < 1 or shape_index > total_shapes:
+                    return json.dumps({"error": f"shape_index {shape_index} out of range (1-{total_shapes})"})
+                indices = [shape_index]
+            else:
+                indices = list(range(1, total_shapes + 1))
+            extracted = []
+            for i in indices:
+                shp = doc.Shapes(i)
+                txt = _shape_text(shp)
+                if txt or shape_index is not None:
+                    extracted.append({"index": i, "name": getattr(shp, "Name", ""), "text": txt})
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "texts": extracted,
+                "count": len(extracted),
+            }, ensure_ascii=False)
+
+        # act == "delete"
+        if shape_indices is not None:
+            if not isinstance(shape_indices, list) or not shape_indices:
+                return json.dumps({"error": "shape_indices must be a non-empty list of 1-based integers"})
+            targets = sorted(set(int(x) for x in shape_indices), reverse=True)
+        elif shape_index is not None:
+            targets = [int(shape_index)]
+        else:
+            return json.dumps({"error": "Provide shape_index or shape_indices for action='delete'"})
+
+        if targets[-1] < 1 or targets[0] > total_shapes:
+            return json.dumps({"error": f"Shape index out of range (1-{total_shapes})"})
+
+        with undo_record(app, "MCP: Delete Shapes", doc):
+            for idx in targets:
+                doc.Shapes(idx).Delete()
+
+        return json.dumps({
+            "success": True,
+            "document": doc.Name,
+            "action": "delete",
+            "deleted_indices": targets,
+            "deleted_count": len(targets),
+            "remaining_shapes": doc.Shapes.Count,
+        }, ensure_ascii=False)
+
+    except Exception as e:
+        return format_error_json(e, context="word_live_manage_shapes")

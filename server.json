@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.ykarapazar/word-mcp-live",
   "title": "Word MCP Live",
-  "description": "Live Microsoft Word editing via MCP — tracked changes, undo, comments, 127 tools",
+  "description": "Live Microsoft Word editing via MCP — tracked changes, undo, comments, 129 tools",
   "repository": {
     "url": "https://github.com/ykarapazar/word-mcp-live",
     "source": "github"

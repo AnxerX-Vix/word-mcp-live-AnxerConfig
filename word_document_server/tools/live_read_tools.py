@@ -10,9 +10,10 @@ import re
 import sys
 import time
 from difflib import SequenceMatcher
+from typing import List, Optional
 
 from word_document_server.defaults import DEFAULT_AUTHOR, DEFAULT_INITIALS
-from word_document_server.core.word_com import describe_error, set_author, restore_author
+from word_document_server.core.word_com import describe_error, format_error_json, set_author, restore_author
 # macOS JXA dispatch
 _MAC_AVAILABLE = __import__('sys').platform == 'darwin'
 
@@ -349,11 +350,34 @@ async def word_live_get_text(filename: str = None) -> str:
         return json.dumps({"error": describe_error(e)})
 
 
+def _compact_item(info: dict, fields: Optional[List[str]] = None, omit_defaults: bool = False) -> dict:
+    """Filter fields and optionally omit default/empty values from a paragraph dict."""
+    explicit = set(fields) if fields else set()
+    if omit_defaults:
+        filtered = {}
+        for k, v in info.items():
+            if k == "index" or k in explicit:
+                filtered[k] = v
+                continue
+            if v is None or v == "" or v == 0 or (k == "style" and v == "Normal"):
+                continue
+            filtered[k] = v
+    else:
+        filtered = info
+    if fields:
+        return {k: v for k, v in filtered.items() if k in explicit}
+    return filtered
+
+
 async def word_live_get_paragraph_format(
     filename: str = None,
     start_paragraph: int = None,
     end_paragraph: int = None,
     include_runs: bool = False,
+    fields: Optional[List[str]] = None,
+    omit_defaults: bool = False,
+    text_preview_chars: Optional[int] = None,
+    include_table_info: bool = False,
 ) -> str:
     """[Requires Word open — Windows or macOS] Inspect paragraph formatting properties for diagnostics.
 
@@ -361,21 +385,20 @@ async def word_live_get_paragraph_format(
     debugging layout issues like unexpected page breaks (caused by keep_with_next chains),
     broken list formatting, wrong styles, or inconsistent fonts.
 
-    Per-paragraph fields returned: index, text_preview (first 80 chars), char_start, char_end,
-    style, font_name, font_size, bold, italic, alignment, space_before_pt, space_after_pt,
-    line_spacing, line_spacing_rule, page_break_before, keep_with_next, keep_together.
-    Also: list_type, list_level, list_string (if paragraph is in a list), highlight_color.
-
-    When include_runs=True, each paragraph also includes a "runs" array with per-run
-    formatting: text, bold, italic, font_name, font_size. Consecutive words with identical
-    formatting are grouped into a single run. Useful for detecting which specific words
-    are bold/italic (e.g., bold sub-clause numbers in otherwise normal text).
+    Supports token-efficient filtering via `fields`, `omit_defaults=True` (omits None, False,
+    0, 0.0, "", and style=="Normal" unless listed in `fields`), and `text_preview_chars`.
+    Table cell metadata (`in_table`, `table_index`, `row`, `col`, `is_row_end_mark`) is
+    included when `include_table_info=True` or automatically when a cell mark (`\\u0007`) is present.
 
     Args:
         filename: Document name or path (None = active document).
         start_paragraph: First paragraph (1-indexed, required).
         end_paragraph: Last paragraph (1-indexed, defaults to start_paragraph).
         include_runs: Include per-run (word-level) formatting detail (default False).
+        fields: Optional list of field names to keep in each paragraph dict.
+        omit_defaults: If True, omit default/empty values to shrink JSON payload.
+        text_preview_chars: Max characters for text_preview (default 80).
+        include_table_info: Include table/cell location metadata (auto-enabled on \\u0007).
 
     Returns:
         JSON with formatting details per paragraph.
@@ -412,14 +435,28 @@ async def word_live_get_paragraph_format(
         }
 
         results = []
+        eff_fields = None
+        if fields is not None:
+            eff_fields = [("text_preview" if f == "text" else f) for f in fields]
+            if include_table_info:
+                for tf in ("in_table", "table_index", "row", "col", "is_row_end_mark"):
+                    if tf not in eff_fields:
+                        eff_fields.append(tf)
+        preview_limit = 80 if text_preview_chars is None else max(0, int(text_preview_chars))
+        table_starts = None
         # One span instead of doc.Paragraphs(i) per index (each is O(i) in Word).
         span = doc.Range(doc.Paragraphs(start_paragraph).Range.Start,
                          doc.Paragraphs(end_paragraph).Range.End)
         for i, para in enumerate(span.Paragraphs, start_paragraph):
             rng = para.Range
             fmt = para.Format
-            text = rng.Text.rstrip("\r\x07")
-            preview = text[:80] + ("..." if len(text) > 80 else "")
+            raw_text = rng.Text
+            has_cell_mark = "\u0007" in raw_text
+            text = raw_text.rstrip("\r\x07")
+            if preview_limit == 0:
+                preview = ""
+            else:
+                preview = text[:preview_limit] + ("..." if len(text) > preview_limit else "")
 
             info = {
                 "index": i,
@@ -439,7 +476,17 @@ async def word_live_get_paragraph_format(
                 "page_break_before": bool(fmt.PageBreakBefore),
                 "keep_with_next": bool(fmt.KeepWithNext),
                 "keep_together": bool(fmt.KeepTogether),
+                "left_indent_pt": fmt.LeftIndent if getattr(fmt, "LeftIndent", None) not in (None, 9999999) else 0.0,
             }
+
+            try:
+                col_val = rng.Font.Color
+                if isinstance(col_val, int) and col_val not in (0, -16777216, 9999999):
+                    info["font_color"] = f"#{col_val & 0xFF:02X}{(col_val >> 8) & 0xFF:02X}{(col_val >> 16) & 0xFF:02X}"
+                else:
+                    info["font_color"] = None
+            except Exception:
+                pass
 
             # List info
             try:
@@ -458,6 +505,49 @@ async def word_live_get_paragraph_format(
                 info["highlight_color"] = rng.HighlightColorIndex
             except Exception:
                 pass
+
+            # Table cell metadata
+            if include_table_info or has_cell_mark:
+                in_table = False
+                try:
+                    in_table = bool(rng.Information(12))  # wdWithInTable
+                except Exception:
+                    in_table = has_cell_mark
+                if has_cell_mark:
+                    in_table = True
+                info["in_table"] = in_table
+                if in_table:
+                    if table_starts is None:
+                        try:
+                            table_starts = {
+                                doc.Tables(t).Range.Start: t
+                                for t in range(1, doc.Tables.Count + 1)
+                            }
+                        except Exception:
+                            table_starts = {}
+                    t_idx = None
+                    try:
+                        if rng.Tables.Count > 0:
+                            t_idx = table_starts.get(rng.Tables(1).Range.Start)
+                    except Exception:
+                        pass
+                    row_idx = None
+                    col_idx = None
+                    is_row_end_mark = False
+                    try:
+                        if rng.Cells.Count > 0:
+                            cell = rng.Cells(1)
+                            row_idx = cell.RowIndex
+                            col_idx = cell.ColumnIndex
+                        elif has_cell_mark:
+                            is_row_end_mark = True
+                    except Exception:
+                        if has_cell_mark and text == "":
+                            is_row_end_mark = True
+                    info["table_index"] = t_idx
+                    info["row"] = row_idx
+                    info["col"] = col_idx
+                    info["is_row_end_mark"] = is_row_end_mark
 
             # Per-run formatting (word-level detail)
             if include_runs:
@@ -490,7 +580,7 @@ async def word_live_get_paragraph_format(
                 except Exception:
                     info["runs_error"] = "Could not read word-level formatting"
 
-            results.append(info)
+            results.append(_compact_item(info, fields=eff_fields, omit_defaults=omit_defaults))
 
         return json.dumps({
             "success": True,
@@ -499,7 +589,7 @@ async def word_live_get_paragraph_format(
         }, ensure_ascii=False)
 
     except Exception as e:
-        return json.dumps({"error": describe_error(e)})
+        return format_error_json(e, context="word_live_get_paragraph_format")
 
 
 async def word_live_get_info(filename: str = None) -> str:
@@ -981,12 +1071,16 @@ async def word_live_resolve_comment(
 async def word_live_delete_comment(
     filename: str = None,
     comment_index: int = None,
+    delete_all: bool = False,
+    comment_indices: Optional[List[int]] = None,
 ) -> str:
-    """Delete a comment from an open Word document.
+    """Delete one, several, or all comments from an open Word document.
 
     Args:
         filename: Document name or path (None = active document).
         comment_index: 1-indexed comment to delete.
+        delete_all: If True, delete all comments in the document in one undo record (Windows).
+        comment_indices: Optional list of 1-indexed comments to delete in descending order (Windows).
 
     Returns:
         JSON with result info.
@@ -998,18 +1092,51 @@ async def word_live_delete_comment(
     if sys.platform != "win32":
         return json.dumps({"error": "Live tools are only available on Windows"})
 
-    if comment_index is None:
-        return json.dumps({"error": "comment_index is required"})
+    if not delete_all and comment_indices is None and comment_index is None:
+        return json.dumps({"error": "Provide comment_index, comment_indices, or delete_all=True"})
 
     try:
         from word_document_server.core.word_com import get_word_app, find_document, undo_record
 
         app = get_word_app()
         doc = find_document(app, filename)
+        total_comments = doc.Comments.Count
 
-        if comment_index < 1 or comment_index > doc.Comments.Count:
+        if delete_all:
+            indices_desc = list(range(total_comments, 0, -1))
+            with undo_record(app, "MCP: Delete All Comments", doc):
+                for idx in indices_desc:
+                    doc.Comments(idx).Delete()
             return json.dumps({
-                "error": f"comment_index {comment_index} out of range (1-{doc.Comments.Count})"
+                "success": True,
+                "document": doc.Name,
+                "deleted_count": len(indices_desc),
+                "deleted_indices": indices_desc,
+                "remaining_comments": doc.Comments.Count,
+            }, ensure_ascii=False)
+
+        if comment_indices is not None:
+            if not isinstance(comment_indices, list) or not comment_indices:
+                return json.dumps({"error": "comment_indices must be a non-empty list of 1-based integers"})
+            unique_desc = sorted(set(int(x) for x in comment_indices), reverse=True)
+            if unique_desc[-1] < 1 or unique_desc[0] > total_comments:
+                return json.dumps({
+                    "error": f"comment_indices out of range (1-{total_comments})"
+                })
+            with undo_record(app, "MCP: Delete Comments", doc):
+                for idx in unique_desc:
+                    doc.Comments(idx).Delete()
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "deleted_count": len(unique_desc),
+                "deleted_indices": unique_desc,
+                "remaining_comments": doc.Comments.Count,
+            }, ensure_ascii=False)
+
+        if comment_index < 1 or comment_index > total_comments:
+            return json.dumps({
+                "error": f"comment_index {comment_index} out of range (1-{total_comments})"
             })
 
         comment = doc.Comments(comment_index)
@@ -1027,7 +1154,7 @@ async def word_live_delete_comment(
         }, ensure_ascii=False)
 
     except Exception as e:
-        return json.dumps({"error": describe_error(e)})
+        return format_error_json(e, context="word_live_delete_comment")
 
 
 async def word_live_list_revisions(filename: str = None) -> str:
@@ -1244,22 +1371,24 @@ async def word_live_get_page_text(
     filename: str = None,
     page: int = 1,
     end_page: int = None,
+    fields: Optional[List[str]] = None,
+    omit_defaults: bool = False,
 ) -> str:
     """[Requires Word open — Windows or macOS] Get text from specific page(s) of an open Word document.
 
-    Returns paragraphs on the requested page(s) with char_start/char_end offsets
-    that can be passed directly to word_live_format_text, word_live_delete_text, etc.
-
-    Uses Word's GoTo API to find page boundaries. For long legal documents, this
-    is much more efficient than reading all paragraphs.
+    Returns paragraphs on the requested page(s) with char_start/char_end offsets,
+    plus `continues_from_prev_page` and `continues_to_next_page` flags when a paragraph
+    spans a page boundary. Supports `fields` and `omit_defaults` for compact payloads.
 
     Args:
         filename: Document name or path (None = active document).
         page: Page number to read (1-indexed, required).
         end_page: Last page to read (inclusive). If None, reads only `page`.
+        fields: Optional list of field names to keep in each paragraph dict.
+        omit_defaults: If True, omit default/empty values (including False continuation flags).
 
     Returns:
-        JSON with paragraphs list, each containing index, text, char_start, char_end.
+        JSON with paragraphs list, each containing index, text, char_start, char_end, and boundary flags.
     """
     if _MAC_AVAILABLE:
         from word_document_server.core.word_mac import mac_get_page_text
@@ -1328,12 +1457,15 @@ async def word_live_get_page_text(
                 break
 
             text = para.Range.Text.rstrip("\r\x07")
-            paragraphs.append({
+            p_info = {
                 "index": i,
                 "text": text,
                 "char_start": p_start,
                 "char_end": p_end,
-            })
+                "continues_from_prev_page": p_start < range_start,
+                "continues_to_next_page": p_end > range_end,
+            }
+            paragraphs.append(_compact_item(p_info, fields=fields, omit_defaults=omit_defaults))
 
         page_label = f"{page}" if page == end_page else f"{page}-{end_page}"
         return json.dumps({
@@ -1348,7 +1480,7 @@ async def word_live_get_page_text(
         }, ensure_ascii=False)
 
     except Exception as e:
-        return json.dumps({"error": describe_error(e)})
+        return format_error_json(e, context="word_live_get_page_text")
 
 
 async def word_live_get_undo_history(

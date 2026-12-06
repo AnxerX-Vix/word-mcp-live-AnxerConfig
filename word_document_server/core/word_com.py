@@ -4,6 +4,7 @@ Provides functions to connect to a running Word instance and find open documents
 Only works on Windows with pywin32 installed.
 """
 
+import json
 import os
 import sys
 import unicodedata
@@ -285,3 +286,44 @@ def describe_error(e: Exception) -> str:
     if desc:
         return f"Word error: {desc}"
     return raw
+
+
+def describe_error_structured(e: Exception, context: str = None) -> dict:
+    """Return a structured error dict with error, hresult (hex), context, and suggestion."""
+    args = getattr(e, "args", ())
+    is_com = type(e).__name__ == "com_error" and bool(args)
+    hr = args[0] if is_com and isinstance(args[0], int) else None
+    excepinfo = args[2] if is_com and len(args) > 2 and isinstance(args[2], tuple) else None
+    scode = excepinfo[5] if excepinfo and len(excepinfo) > 5 and isinstance(excepinfo[5], int) else None
+    effective_hr = scode if (hr == -2147352567 and scode is not None) else hr
+    hresult_hex = f"0x{effective_hr & 0xFFFFFFFF:08x}" if effective_hr is not None else None
+
+    raw = str(e)
+    desc = (excepinfo[2] or "").strip() if excepinfo and len(excepinfo) > 2 else ""
+
+    if (isinstance(e, AttributeError) and raw.startswith("<unknown>.")) or hr in _BUSY_HRESULTS or scode in _BUSY_HRESULTS:
+        suggestion = "Close any open dialog box or modal prompt in Microsoft Word and retry."
+    elif hr in _GONE_HRESULTS or scode in _GONE_HRESULTS:
+        suggestion = "Verify Microsoft Word is running and call word_live_list_open to confirm the document is open."
+    elif scode == _LOCKED_SCODE or "locked for editing" in desc:
+        suggestion = "Disable Restrict Editing or unlock the document in Word before making edits."
+    elif hresult_hex == "0x800a1200":
+        suggestion = "Check that list levels (1-9), 1-based indices, or numeric arguments are within Word's valid range."
+    elif hresult_hex in ("0x800a1735", "0x800a173d"):
+        suggestion = "Re-query document indices with word_live_get_info or word_live_list_open because targets may have shifted."
+    elif is_com:
+        suggestion = "Inspect the document state with word_live_list_open or word_live_get_info and retry with adjusted parameters."
+    else:
+        suggestion = "Verify tool parameters against the open document state and retry."
+
+    return {
+        "error": describe_error(e),
+        "hresult": hresult_hex,
+        "context": context,
+        "suggestion": suggestion,
+    }
+
+
+def format_error_json(e: Exception, context: str = None) -> str:
+    """Serialize describe_error_structured(e, context) as JSON."""
+    return json.dumps(describe_error_structured(e, context=context), ensure_ascii=False)

@@ -6,7 +6,7 @@ Supports multiple transports: stdio, sse, and streamable-http using standalone F
 
 import os
 import sys
-from typing import Optional
+from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 
 # Load environment variables from .env file. This must run before anything
@@ -164,6 +164,30 @@ mcp = FastMCP("Word Document Server", version=__version__)
 
 def register_tools():
     """Register all tools with the MCP server using FastMCP decorators."""
+    live_only = os.getenv("MCP_LIVE_ONLY", "").strip().lower() in ("1", "true", "yes")
+    _orig_tool = mcp.tool
+
+    if live_only:
+        def _live_only_tool(*t_args, **t_kwargs):
+            base_dec = _orig_tool(*t_args, **t_kwargs)
+
+            def _wrap(fn):
+                if fn.__name__.startswith("word_live_") or fn.__name__ == "word_screen_capture":
+                    return base_dec(fn)
+                return fn
+
+            return _wrap
+
+        mcp.tool = _live_only_tool
+
+    try:
+        _register_all_tools()
+    finally:
+        mcp.tool = _orig_tool
+
+
+def _register_all_tools():
+    """Inner registration body wrapped by register_tools()."""
     
     # Document tools (create, copy, info, etc.)
     @mcp.tool(
@@ -1022,6 +1046,8 @@ def register_tools():
         page_break_before: bool = None,
         preserve_direct_formatting: bool = False,
         track_changes: bool = False,
+        operations: Optional[List[Dict[str, Any]]] = None,
+        suppress_screen_update: bool = True,
     ):
         return live_tools.word_live_format_text(
             filename, start, end, start_paragraph, end_paragraph,
@@ -1029,6 +1055,7 @@ def register_tools():
             font_name, font_size, font_color, highlight_color,
             style_name, paragraph_alignment, page_break_before,
             preserve_direct_formatting, track_changes,
+            operations, suppress_screen_update,
         )
 
     @mcp.tool(
@@ -1068,10 +1095,11 @@ def register_tools():
         position: str = "after",
         style: str = None,
         track_changes: bool = False,
+        index_base: int = 1,
     ):
         return live_tools.word_live_insert_paragraphs(
             filename, paragraphs, target_text, target_paragraph_index,
-            position, style, track_changes,
+            position, style, track_changes, index_base,
         )
 
     @mcp.tool(
@@ -1115,10 +1143,17 @@ def register_tools():
         table_alignment: str = None,
         cell_shading: list = None,
         autofit: str = None,
+        repeat_header_rows: Optional[List[int]] = None,
+        allow_row_break_across_pages: Optional[bool] = None,
+        cell_vertical_alignment: Optional[str] = None,
+        cell_padding_pt: Optional[Dict[str, float]] = None,
+        borders: Optional[Dict[str, Any]] = None,
     ):
         return live_tools.word_live_format_table(
             filename, table_index, border_style, cell_bold, cell_alignment,
-            column_widths, table_alignment, cell_shading, autofit
+            column_widths, table_alignment, cell_shading, autofit,
+            repeat_header_rows, allow_row_break_across_pages,
+            cell_vertical_alignment, cell_padding_pt, borders,
         )
 
     @mcp.tool(
@@ -1146,12 +1181,23 @@ def register_tools():
         autofit_mode: str = "content",
         accept_revisions: bool = False,
         track_changes: bool = False,
+        image_path: Optional[str] = None,
+        width_cm: Optional[float] = None,
+        height_cm: Optional[float] = None,
+        alignment: Optional[str] = None,
+        nested_rows: Optional[int] = None,
+        nested_cols: Optional[int] = None,
+        data: Optional[list] = None,
     ):
         return live_tools.word_live_modify_table(
-            filename, table_index, operation, row, col, text,
-            before_row, before_col, header, cells,
-            start_row, start_col, end_row, end_col,
-            autofit_mode, accept_revisions, track_changes,
+            filename=filename, table_index=table_index, operation=operation,
+            row=row, col=col, text=text, before_row=before_row, before_col=before_col,
+            header=header, cells=cells, start_row=start_row, start_col=start_col,
+            end_row=end_row, end_col=end_col, autofit_mode=autofit_mode,
+            accept_revisions=accept_revisions, track_changes=track_changes,
+            image_path=image_path, width_cm=width_cm, height_cm=height_cm,
+            alignment=alignment, nested_rows=nested_rows, nested_cols=nested_cols,
+            data=data,
         )
 
     @mcp.tool(
@@ -1297,9 +1343,14 @@ def register_tools():
         start_paragraph: int = None,
         end_paragraph: int = None,
         include_runs: bool = False,
+        fields: Optional[list[str]] = None,
+        omit_defaults: bool = False,
+        text_preview_chars: Optional[int] = None,
+        include_table_info: bool = False,
     ):
         return live_read_tools.word_live_get_paragraph_format(
             filename, start_paragraph, end_paragraph, include_runs,
+            fields, omit_defaults, text_preview_chars, include_table_info,
         )
 
     @mcp.tool(
@@ -1453,12 +1504,27 @@ def register_tools():
     def word_live_delete_comment(
         filename: str = None,
         comment_index: int = None,
+        delete_all: bool = False,
+        comment_indices: Optional[List[int]] = None,
     ):
-        """[Requires Word open — Windows or macOS] Delete a comment from a Word document open in Word.
-        Permanently removes the comment. Use word_live_get_comments to find comment_index.
-        Requires Word running."""
+        """[Requires Word open — Windows or macOS] Delete one, multiple, or all comments from an open Word document.
+
+        Permanently removes comments inside a single undoable Word record. Use word_live_get_comments
+        to inspect available 1-based comment indices. On Windows, supports deleting a single comment
+        (`comment_index`), a batch of indices (`comment_indices`, automatically deleted in descending
+        order to avoid index shifting), or every comment in the document (`delete_all=True`).
+
+        Args:
+            filename: Document name or path (None = active document).
+            comment_index: 1-based index of a single comment to delete.
+            delete_all: If True, delete all comments in the document in one undoable step (Windows).
+            comment_indices: Optional list of 1-based comment indices to delete in descending order (Windows).
+
+        Returns:
+            JSON string with deleted comment details or deleted count and remaining count.
+        """
         return live_read_tools.word_live_delete_comment(
-            filename, comment_index
+            filename, comment_index, delete_all, comment_indices,
         )
 
     @mcp.tool(
@@ -1516,9 +1582,11 @@ def register_tools():
         filename: str = None,
         page: int = 1,
         end_page: int = None,
+        fields: Optional[list[str]] = None,
+        omit_defaults: bool = False,
     ):
         return live_read_tools.word_live_get_page_text(
-            filename, page, end_page,
+            filename, page, end_page, fields, omit_defaults,
         )
 
     @mcp.tool(
@@ -2001,6 +2069,37 @@ def register_tools():
 
     @mcp.tool(
         annotations=ToolAnnotations(
+            title="Word Live Manage Shapes",
+            destructiveHint=True,
+        ),
+    )
+    def word_live_manage_shapes(
+        filename: Optional[str] = None,
+        action: str = "list",
+        shape_index: Optional[int] = None,
+        shape_indices: Optional[List[int]] = None,
+    ):
+        """[Windows only] List, extract text from, or delete floating shapes and textboxes in an open Word document.
+
+        Inspects doc.Shapes in real time and lets you clean up floating textboxes that distort
+        document flow. When deleting multiple shapes via shape_indices, indices are sorted in
+        descending order inside a single undoable Word record so remaining indices do not shift.
+
+        Args:
+            filename: Document name or path (None = active document).
+            action: Operation to perform: "list", "extract_text", or "delete".
+            shape_index: 1-based shape index for "extract_text" (optional) or "delete".
+            shape_indices: List of 1-based shape indices for batch deletion in descending order.
+
+        Returns:
+            JSON string with shape metadata, extracted text entries, or deletion summary.
+        """
+        return live_tools.word_live_manage_shapes(
+            filename, action, shape_index, shape_indices,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
             title="Word Live Insert Equation",
             destructiveHint=True,
         ),
@@ -2097,11 +2196,40 @@ def register_tools():
         footer_text: str = None,
         header_alignment: str = "center",
         footer_alignment: str = "center",
+        link_to_previous: Optional[bool] = None,
+        different_first_page: Optional[bool] = None,
+        header_image_path: Optional[str] = None,
+        header_image_width_cm: Optional[float] = None,
+        clear_existing: bool = False,
     ):
-        """[Requires Word open — Windows or macOS] Add header and/or footer to a section in a Word document open in Word. Requires Word running."""
+        """[Requires Word open — Windows or macOS] Add or configure header and footer content in an open Word document.
+
+        On Windows, also supports unlinking headers/footers from the previous section
+        (`link_to_previous`), enabling a distinct first-page header/footer (`different_first_page`),
+        clearing prior header/footer text (`clear_existing`), and inserting an inline letterhead logo
+        into the primary header (`header_image_path` + `header_image_width_cm`).
+
+        Args:
+            filename: Document name or path (None = active document).
+            section_index: 1-based section index (default 1).
+            header_text: Primary header text (None leaves unchanged).
+            footer_text: Primary footer text (None leaves unchanged).
+            header_alignment: Header alignment: "left", "center", or "right".
+            footer_alignment: Footer alignment: "left", "center", or "right".
+            link_to_previous: Link header/footer to the previous section (Windows, True/False).
+            different_first_page: Enable a separate first-page header/footer (Windows, True/False).
+            header_image_path: Image path to insert into the primary header (Windows).
+            header_image_width_cm: Target width in centimeters for the inserted header image (Windows).
+            clear_existing: Clear existing header/footer text before writing (Windows, default False).
+
+        Returns:
+            JSON string with section index and applied header/footer changes.
+        """
         return live_layout_tools.word_live_add_header_footer(
             filename, section_index, header_text, footer_text,
             header_alignment, footer_alignment,
+            link_to_previous, different_first_page,
+            header_image_path, header_image_width_cm, clear_existing,
         )
 
     @mcp.tool(
@@ -2118,11 +2246,38 @@ def register_tools():
         prefix: str = "",
         suffix: str = "",
         include_total: bool = False,
+        number_style: Optional[str] = None,
+        restart_numbering: Optional[bool] = None,
+        starting_number: Optional[int] = None,
+        remove: bool = False,
     ):
-        """[Requires Word open — Windows or macOS] Add page numbers to header or footer in a Word document open in Word. Requires Word running."""
+        """[Requires Word open — Windows or macOS] Add, configure, or remove page numbers in an open Word document.
+
+        On Windows, supports selecting number format (`number_style`), restarting numbering per
+        section (`restart_numbering`, `starting_number`), or removing page numbers (`remove=True`)
+        from the specified section's header or footer inside a single undoable Word record.
+
+        Args:
+            filename: Document name or path (None = active document).
+            section_index: 1-based section index (default 1).
+            position: Placement: "header" or "footer" (default "footer").
+            alignment: Alignment: "left", "center", or "right" (default "center").
+            prefix: Optional text before the page number.
+            suffix: Optional text after the page number.
+            include_total: Append " / N" total page count field (default False).
+            number_style: Optional style (Windows): "arabic", "lower_roman", "upper_roman",
+                "lower_letter", or "upper_letter".
+            restart_numbering: Restart page numbering at this section (Windows, True/False).
+            starting_number: Explicit starting page number for this section (Windows).
+            remove: Remove existing page numbers and PAGE/NUMPAGES fields from this section (Windows).
+
+        Returns:
+            JSON string with page numbering configuration or removal confirmation.
+        """
         return live_layout_tools.word_live_add_page_numbers(
             filename, section_index, position, alignment,
             prefix, suffix, include_total,
+            number_style, restart_numbering, starting_number, remove,
         )
 
     @mcp.tool(
@@ -2138,6 +2293,42 @@ def register_tools():
         """[Requires Word open — Windows or macOS] Add a section break (new_page, continuous, even_page, odd_page) to a Word document open in Word. Requires Word running."""
         return live_layout_tools.word_live_add_section_break(
             filename, break_type,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Word Live Manage Sections",
+            destructiveHint=True,
+        ),
+    )
+    def word_live_manage_sections(
+        filename: Optional[str] = None,
+        action: str = "list",
+        section_index: Optional[int] = None,
+        keep_indices: Optional[List[int]] = None,
+        paragraph_index: Optional[int] = None,
+        break_type: str = "next_page",
+    ):
+        """[Windows only] List sections, insert section breaks, or delete redundant section breaks in an open Word document.
+
+        Supports inspecting section boundaries and header/footer link states (`action="list"`),
+        inserting a section break before a 1-based `paragraph_index` or at the active cursor
+        (`action="insert_break"`), deleting a specific section break (`action="delete_break"`),
+        or removing all section breaks except those listed in `keep_indices` (`action="keep_only"`).
+
+        Args:
+            filename: Document name or path (None = active document).
+            action: Operation to perform: "list", "insert_break", "delete_break", or "keep_only".
+            section_index: 1-based section break index to delete for action="delete_break" (1 .. Sections.Count - 1).
+            keep_indices: List of 1-based section break indices to preserve for action="keep_only".
+            paragraph_index: Optional 1-based paragraph index to insert the break before (defaults to cursor).
+            break_type: Break kind for action="insert_break": "next_page", "continuous", "even_page", or "odd_page".
+
+        Returns:
+            JSON string with section list or break operation summary.
+        """
+        return live_layout_tools.word_live_manage_sections(
+            filename, action, section_index, keep_indices, paragraph_index, break_type,
         )
 
     @mcp.tool(
@@ -2158,12 +2349,51 @@ def register_tools():
         keep_with_next: bool = None,
         keep_together: bool = None,
         alignment: str = None,
+        left_indent_cm: Optional[float] = None,
+        right_indent_cm: Optional[float] = None,
+        first_line_indent_cm: Optional[float] = None,
+        tab_stops: Optional[List[Dict[str, Any]]] = None,
+        clear_existing_tabs: bool = False,
+        operations: Optional[List[Dict[str, Any]]] = None,
+        suppress_screen_update: bool = True,
     ):
-        """[Requires Word open — Windows or macOS] Set paragraph spacing and layout properties in a Word document open in Word. Paragraphs are 1-indexed. Requires Word running."""
+        """[Requires Word open — Windows or macOS] Set paragraph spacing, indentation, tab stops, and layout properties in an open Word document.
+
+        Paragraphs are 1-indexed. Supports single-range mode and Windows batch mode via `operations`,
+        executing multiple updates in one undoable Word record while disabling `app.ScreenUpdating`.
+        When `0 < line_spacing <= 5.0` and `line_spacing_rule` is omitted or `"multiple"`, the value
+        is automatically converted to points as a line multiplier (`line_spacing * 12.0`, e.g., `1.5` -> `18.0` pt);
+        values `> 5.0` or explicit `"exactly"`/`"at_least"` rules are applied directly in points.
+
+        Args:
+            filename: Document name or path (None = active document).
+            paragraph_index: Single 1-based paragraph index (ignored when start/end or operations are given).
+            start_paragraph: Start of 1-based paragraph range (inclusive).
+            end_paragraph: End of 1-based paragraph range (inclusive).
+            space_before_pt: Space before paragraph in points.
+            space_after_pt: Space after paragraph in points.
+            line_spacing: Line multiplier (<= 5.0 for multiple/auto) or value in points (> 5.0 / exact / at_least).
+            line_spacing_rule: "single", "1.5_lines", "double", "at_least", "exactly", or "multiple".
+            keep_with_next: Keep paragraph on the same page as the following paragraph.
+            keep_together: Keep all lines of the paragraph on the same page.
+            alignment: Paragraph alignment: "left", "center", "right", or "justify".
+            left_indent_cm: Left indentation in centimeters (Windows).
+            right_indent_cm: Right indentation in centimeters (Windows).
+            first_line_indent_cm: First-line indentation in centimeters; negative values create a hanging indent (Windows).
+            tab_stops: Optional list of tab stop dicts (`{"position_cm": float, "alignment": "left"|"center"|"right"|"decimal", "leader": "none"|"dots"|"dashes"}`) (Windows).
+            clear_existing_tabs: Clear existing custom tab stops on target paragraphs before adding new ones (Windows).
+            operations: Optional list of operation dicts for batch execution (Windows).
+            suppress_screen_update: Temporarily disable `app.ScreenUpdating` during batch execution (default True).
+
+        Returns:
+            JSON string with counts of executed operations and affected paragraphs.
+        """
         return live_layout_tools.word_live_set_paragraph_spacing(
             filename, paragraph_index, start_paragraph, end_paragraph,
             space_before_pt, space_after_pt, line_spacing, line_spacing_rule,
             keep_with_next, keep_together, alignment,
+            left_indent_cm, right_indent_cm, first_line_indent_cm,
+            tab_stops, clear_existing_tabs, operations, suppress_screen_update,
         )
 
     @mcp.tool(
