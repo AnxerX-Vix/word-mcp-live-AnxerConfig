@@ -15,12 +15,13 @@ passed as find_text.
 _FORBIDDEN_FIND_CHARS = {chr(c) for c in range(0x20)} - {"\t", "\n", "\r"}
 
 
-def reject_control_chars(label: str, text: str) -> None:
+def reject_control_chars(label: str, text: str, allow_soft_break: bool = False) -> None:
     """Raise ValueError if `text` contains forbidden control characters.
 
     Args:
         label: Parameter name for the error message (e.g. "find_text").
         text:  The string to validate.
+        allow_soft_break: When True, permit Word soft line break (`\\x0b`).
 
     Raises:
         ValueError: with a message naming the offending bytes (hex) and
@@ -28,7 +29,8 @@ def reject_control_chars(label: str, text: str) -> None:
     """
     if not text:
         return
-    bad = sorted({hex(ord(c)) for c in text if c in _FORBIDDEN_FIND_CHARS})
+    forbidden = _FORBIDDEN_FIND_CHARS - {"\x0b"} if allow_soft_break else _FORBIDDEN_FIND_CHARS
+    bad = sorted({hex(ord(c)) for c in text if c in forbidden})
     if bad:
         raise ValueError(
             f"{label} contains forbidden control characters {bad}. "

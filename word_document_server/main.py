@@ -1015,7 +1015,7 @@ def _register_all_tools():
         track_changes: bool = False,
     ):
         """[Requires Word open — Windows or macOS] Insert text into a Word document that is open in Word.
-        Position: 'start', 'end', 'cursor', or character offset. Requires Word running."""
+        Position: 'start', 'end', 'cursor', or character offset. Supports '^l' for Word soft line breaks. Requires Word running."""
         return live_tools.word_live_insert_text(
             filename, text, position, bookmark, track_changes
         )
@@ -1114,7 +1114,7 @@ def _register_all_tools():
         cols: int = 2,
         position: str = "end",
         data: list = None,
-        style: str = "Table Grid",
+        style: Optional[str] = "Table Grid",
         autofit: str = "window",
         track_changes: bool = False,
     ):
@@ -1148,12 +1148,15 @@ def _register_all_tools():
         cell_vertical_alignment: Optional[str] = None,
         cell_padding_pt: Optional[Dict[str, float]] = None,
         borders: Optional[Dict[str, Any]] = None,
+        operations: Optional[List[Dict[str, Any]]] = None,
+        suppress_screen_update: bool = True,
     ):
         return live_tools.word_live_format_table(
             filename, table_index, border_style, cell_bold, cell_alignment,
             column_widths, table_alignment, cell_shading, autofit,
             repeat_header_rows, allow_row_break_across_pages,
             cell_vertical_alignment, cell_padding_pt, borders,
+            operations, suppress_screen_update,
         )
 
     @mcp.tool(
@@ -1274,6 +1277,13 @@ def _register_all_tools():
         h2_space_before: float = None,
         h2_space_after: float = None,
         line_spacing: float = None,
+        h3_paragraphs: Optional[List[int]] = None,
+        h3_number_format: Optional[str] = None,
+        h3_font_size: Optional[float] = None,
+        h3_bold: Optional[bool] = None,
+        h3_space_before: Optional[float] = None,
+        h3_space_after: Optional[float] = None,
+        trailing_character: str = "tab",
     ):
         return live_tools.word_live_setup_heading_numbering(
             filename, h1_paragraphs, h2_paragraphs, heading_map,
@@ -1282,6 +1292,8 @@ def _register_all_tools():
             font_name, h1_size, h2_size, bold, alignment, font_color,
             h1_space_before, h1_space_after, h2_space_before, h2_space_after,
             line_spacing,
+            h3_paragraphs, h3_number_format, h3_font_size, h3_bold,
+            h3_space_before, h3_space_after, trailing_character,
         )
 
     # --- Live read tools (Windows or macOS, requires Word running) ---
@@ -1664,12 +1676,13 @@ def _register_all_tools():
         border_width_pt: float = None,
         border_color: str = None,
         link_to_file: bool = False,
+        own_paragraph: bool = True,
     ):
         return live_tools.word_live_insert_image(
             filename, image_path, paragraph_index, position,
             width_inches, height_inches, width_pt, height_pt,
             alignment, wrapping, border_style, border_width_pt,
-            border_color, link_to_file
+            border_color, link_to_file, own_paragraph,
         )
 
     @mcp.tool(

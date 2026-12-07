@@ -49,7 +49,7 @@ async def word_live_insert_text(
 
     Args:
         filename: Document name or path (None = active document).
-        text: Text to insert (no length limit — auto-chunked if needed).
+        text: Text to insert (no length limit — auto-chunked if needed). Supports `^l` for Word soft line breaks (`\\x0b`).
         position: "start", "end", "cursor", or character offset as string.
         bookmark: Insert after a named bookmark (overrides position).
         track_changes: Track the insertion as a revision.
@@ -57,13 +57,16 @@ async def word_live_insert_text(
     Returns:
         JSON with result info.
     """
+    # Convert Word soft line break token (^l) before control-char validation.
+    text = text.replace("^l", "\x0b")
+
     # Reject control bytes (notably \x07 cell separator) — inserting
     # these outside a real table creates invalid document state that
     # subsequent Find/Replace and table operations cannot recover from.
     # Runs before the platform branch so macOS is guarded too.
     from word_document_server.utils.text_safety import reject_control_chars
     try:
-        reject_control_chars("text", text)
+        reject_control_chars("text", text, allow_soft_break=True)
     except ValueError as e:
         return json.dumps({"error": str(e)})
 
@@ -650,45 +653,62 @@ async def word_live_setup_heading_numbering(
     h2_space_before: float = None,
     h2_space_after: float = None,
     line_spacing: float = None,
+    h3_paragraphs: Optional[List[int]] = None,
+    h3_number_format: Optional[str] = None,
+    h3_font_size: Optional[float] = None,
+    h3_bold: Optional[bool] = None,
+    h3_space_before: Optional[float] = None,
+    h3_space_after: Optional[float] = None,
+    trailing_character: str = "tab",
 ) -> str:
-    r"""[Requires Word open — Windows or macOS] Set up auto-numbered headings with multilevel list (1. / 1.1).
+    r"""[Requires Word open — Windows or macOS] Set up auto-numbered headings with multilevel list (1. / 1.1 / 1.1.1).
 
-    Creates a multilevel list template linked to Heading 1 and Heading 2 styles.
-    Default formats: Level 1 = "%1." (produces "1."), Level 2 = "%1.%2" (produces "1.1").
+    Creates a multilevel list template linked to Heading 1, Heading 2, and (optionally) Heading 3 styles.
+    Default formats: Level 1 = "%1." (produces "1."), Level 2 = "%1.%2" (produces "1.1"),
+    Level 3 = "%1.%2.%3" (produces "1.1.1").
     Custom formats supported — e.g., h1_number_format="MADDE %1 – " produces "MADDE 1 – ".
 
-    Applies styles and numbering to the specified paragraphs, then optionally
-    strips manual number prefixes. Recognizes two patterns:
+    Applies styles and numbering to the specified paragraphs, preserves existing PageBreakBefore flags,
+    and optionally strips manual number prefixes. Recognizes two patterns:
     - Numeric: "1. ", "6.2. ", "10.3 " (regex: ^\d+(\.\d+)*\.?\s+)
     - MADDE: "MADDE 6 – ", "MADDE 10 - " (regex: ^MADDE\s+\d+\s*[–-]\s*)
 
-    If any style parameter is provided, Heading 1 and Heading 2 styles are
-    customized before applying. If no style params are given, only numbering
-    is applied (existing styles are preserved).
+    If any style parameter is provided, target Heading styles are customized before applying.
+    If no style params are given, only numbering is applied (existing styles are preserved).
 
     Args:
         filename: Document name or path (None = active document).
         h1_paragraphs: List of 1-indexed paragraph numbers for Heading 1 (main sections).
         h2_paragraphs: List of 1-indexed paragraph numbers for Heading 2 (sub-sections).
+        heading_map: Optional heading map (macOS).
         strip_manual_numbers: Remove leading number/MADDE prefix from headings (default True).
         h1_number_format: Custom Level 1 format (default "%1."). Use %1 for the number.
             Example: "MADDE %1 – " produces "MADDE 1 – ", "MADDE 2 – ", etc.
         h2_number_format: Custom Level 2 format (default "%1.%2"). Use %1 and %2.
             Example: "%1.%2." produces "1.1.", "1.2.", etc.
-        font_name: Font family for both heading styles (e.g., "Cambria").
+        font_name: Font family for heading styles (e.g., "Cambria").
         h1_size: Font size in points for Heading 1 (e.g., 13).
         h2_size: Font size in points for Heading 2 (e.g., 11).
-        bold: Set bold on both heading styles (True/False).
+        bold: Set bold on heading styles (True/False).
         alignment: Paragraph alignment — "left", "center", "right", "justify".
         font_color: Text color as "#RRGGBB" hex (e.g., "#0D0D0D").
         h1_space_before: Space before Heading 1 in points (e.g., 18).
         h1_space_after: Space after Heading 1 in points (e.g., 6).
         h2_space_before: Space before Heading 2 in points (e.g., 12).
         h2_space_after: Space after Heading 2 in points (e.g., 6).
-        line_spacing: Line spacing in points for both heading styles (e.g., 13.8 for 1.15x).
+        line_spacing: Line spacing in points for heading styles (e.g., 13.8 for 1.15x).
+        h3_paragraphs: Optional list of 1-indexed paragraph numbers for Heading 3 (Windows).
+        h3_number_format: Custom Level 3 format (default "%1.%2.%3") (Windows).
+        h3_font_size: Font size in points for Heading 3 (Windows).
+        h3_bold: Set bold on Heading 3 (overrides `bold` for Heading 3 if given) (Windows).
+        h3_space_before: Space before Heading 3 in points (Windows).
+        h3_space_after: Space after Heading 3 in points (Windows).
+        trailing_character: Character inserted after heading number: "tab" (default, wdTrailingTab=0),
+            "space" (wdTrailingSpace=1), or "none" (wdTrailingNone=2). Use "none" or "space" for
+            centered headings (e.g., "BAB 1") so they do not shift left by a tab stop.
 
     Returns:
-        JSON with h1_applied, h2_applied, and stripped counts.
+        JSON with h1_applied, h2_applied, h3_applied, and stripped counts.
     """
     import re
 
@@ -718,8 +738,13 @@ async def word_live_setup_heading_numbering(
     if sys.platform != "win32":
         return json.dumps({"error": "Live tools only on Windows"})
 
-    if not h1_paragraphs and not h2_paragraphs:
-        return json.dumps({"error": "Provide h1_paragraphs and/or h2_paragraphs"})
+    if not h1_paragraphs and not h2_paragraphs and not h3_paragraphs:
+        return json.dumps({"error": "Provide h1_paragraphs, h2_paragraphs, and/or h3_paragraphs"})
+
+    trailing_map = {"tab": 0, "space": 1, "none": 2}
+    trailing_val = trailing_map.get((trailing_character or "tab").lower())
+    if trailing_val is None:
+        return json.dumps({"error": f"Invalid trailing_character '{trailing_character}'. Use: tab, space, none"})
 
     try:
         from word_document_server.core.word_com import get_word_app, find_document, undo_record
@@ -740,12 +765,17 @@ async def word_live_setup_heading_numbering(
             )
             return rng if rng.Find.Found else None
 
+        use_h3 = bool(h3_paragraphs) or any(
+            p is not None for p in (h3_number_format, h3_font_size, h3_bold, h3_space_before, h3_space_after)
+        )
+
         with undo_record(app, "MCP: Setup Heading Numbering", doc):
             # --- Optionally customize heading styles ---
             has_style_params = any(p is not None for p in [
-                font_name, h1_size, h2_size, bold, alignment, font_color,
+                font_name, h1_size, h2_size, h3_font_size, bold, h3_bold,
+                alignment, font_color,
                 h1_space_before, h1_space_after, h2_space_before, h2_space_after,
-                line_spacing,
+                h3_space_before, h3_space_after, line_spacing,
             ])
 
             # These need to be defined unconditionally so the
@@ -763,17 +793,24 @@ async def word_live_setup_heading_numbering(
                     r, g, b = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
                     color_int = r + (g << 8) + (b << 16)
 
-                for style_id, size, sp_before, sp_after in [
-                    (-2, h1_size, h1_space_before, h1_space_after),
-                    (-3, h2_size, h2_space_before, h2_space_after),
-                ]:
+                style_specs = [
+                    (-2, h1_size, bold, h1_space_before, h1_space_after),
+                    (-3, h2_size, bold, h2_space_before, h2_space_after),
+                ]
+                if use_h3:
+                    style_specs.append((
+                        -4, h3_font_size, h3_bold if h3_bold is not None else bold,
+                        h3_space_before, h3_space_after,
+                    ))
+
+                for style_id, size, is_bold, sp_before, sp_after in style_specs:
                     s = doc.Styles(style_id)
                     if font_name is not None:
                         s.Font.Name = font_name
                     if size is not None:
                         s.Font.Size = size
-                    if bold is not None:
-                        s.Font.Bold = bold
+                    if is_bold is not None:
+                        s.Font.Bold = is_bold
                         s.Font.Italic = False
                     if color_int is not None:
                         s.Font.Color = color_int
@@ -787,7 +824,7 @@ async def word_live_setup_heading_numbering(
                         s.ParagraphFormat.LineSpacingRule = 5  # multiple
                         s.ParagraphFormat.LineSpacing = line_spacing
                     # H1 keeps with next (heading stays with first body para).
-                    # H2 does NOT — sub-clauses are often full paragraphs;
+                    # H2/H3 do NOT — sub-clauses are often full paragraphs;
                     # chaining keep_with_next across them breaks page layout.
                     s.ParagraphFormat.KeepWithNext = (style_id == -2)
                     s.ParagraphFormat.KeepTogether = False
@@ -796,41 +833,34 @@ async def word_live_setup_heading_numbering(
             lt = doc.ListTemplates.Add(OutlineNumbered=True)
             h1_fmt = h1_number_format or "%1."
             h2_fmt = h2_number_format or "%1.%2"
+            level_specs = [
+                (1, h1_fmt, "Heading 1"),
+                (2, h2_fmt, "Heading 2"),
+            ]
+            if use_h3:
+                level_specs.append((3, h3_number_format or "%1.%2.%3", "Heading 3"))
 
-            # Level 1 linked to Heading 1
-            lv1 = lt.ListLevels(1)
-            lv1.NumberFormat = h1_fmt
-            lv1.NumberStyle = 0  # wdListNumberStyleArabic
-            lv1.StartAt = 1
-            lv1.Alignment = 0  # left
-            lv1.NumberPosition = 0
-            if len(h1_fmt) > 5:
-                # Long format (e.g., "MADDE %1 – ") — text follows number directly
-                lv1.TextPosition = 0
-                lv1.TabPosition = 0
-            else:
-                lv1.TextPosition = 28  # ~1cm indent for text after number
-                lv1.TabPosition = 28
-            lv1.LinkedStyle = "Heading 1"
-
-            # Level 2 linked to Heading 2
-            lv2 = lt.ListLevels(2)
-            lv2.NumberFormat = h2_fmt
-            lv2.NumberStyle = 0
-            lv2.StartAt = 1
-            lv2.Alignment = 0
-            lv2.NumberPosition = 0
-            if len(h2_fmt) > 5:
-                lv2.TextPosition = 0
-                lv2.TabPosition = 0
-            else:
-                lv2.TextPosition = 28
-                lv2.TabPosition = 28
-            lv2.LinkedStyle = "Heading 2"
+            for lvl_num, fmt_str, linked_style in level_specs:
+                lv = lt.ListLevels(lvl_num)
+                lv.NumberFormat = fmt_str
+                lv.NumberStyle = 0  # wdListNumberStyleArabic
+                lv.StartAt = 1
+                lv.Alignment = 0  # left
+                lv.NumberPosition = 0
+                lv.TrailingCharacter = trailing_val
+                if trailing_val != 0 or len(fmt_str) > 5:
+                    # Non-tab trailing or long format (e.g., "MADDE %1 – ") — no tab indent
+                    lv.TextPosition = 0
+                    lv.TabPosition = 0
+                else:
+                    lv.TextPosition = 28  # ~1cm indent for text after number
+                    lv.TabPosition = 28
+                lv.LinkedStyle = linked_style
 
             # --- Apply styles to paragraphs ---
             h1_applied = 0
             h2_applied = 0
+            h3_applied = 0
             restyle_failures = []
 
             all_heading_paras = []
@@ -838,34 +868,52 @@ async def word_live_setup_heading_numbering(
                 all_heading_paras.append((idx, -2))  # wdStyleHeading1
             for idx in (h2_paragraphs or []):
                 all_heading_paras.append((idx, -3))  # wdStyleHeading2
+            for idx in (h3_paragraphs or []):
+                all_heading_paras.append((idx, -4))  # wdStyleHeading3
             all_heading_paras.sort(key=lambda x: x[0])
+
+            # Preserve existing PageBreakBefore flags across style/list mutations
+            saved_page_breaks = {}
+            total_paras = doc.Paragraphs.Count
+            for para_idx, _ in all_heading_paras:
+                if 1 <= para_idx <= total_paras and para_idx not in saved_page_breaks:
+                    try:
+                        pb = doc.Paragraphs(para_idx).Format.PageBreakBefore
+                        if pb != 9999999:
+                            saved_page_breaks[para_idx] = bool(pb)
+                    except Exception:
+                        pass
 
             target_style = {-2: doc.Styles(-2), -3: doc.Styles(-3)}
             target_label = {-2: "Heading 1", -3: "Heading 2"}
+            if use_h3:
+                target_style[-4] = doc.Styles(-4)
+                target_label[-4] = "Heading 3"
 
             def _apply_direct_formatting(rng, sid):
                 """When has_style_params is True, mirror the heading-style
                 customizations onto the range itself — this defeats any
                 direct formatting inherited from a custom template style
                 (e.g. "Font Style30/31") that would otherwise override the
-                newly assigned Heading 1/2 style."""
+                newly assigned Heading 1/2/3 style."""
                 if not has_style_params:
                     return
                 try:
                     if font_name is not None:
                         rng.Font.Name = font_name
-                    size = h1_size if sid == -2 else h2_size
+                    size = {-2: h1_size, -3: h2_size, -4: h3_font_size}[sid]
                     if size is not None:
                         rng.Font.Size = size
-                    if bold is not None:
-                        rng.Font.Bold = bold
+                    is_bold = h3_bold if (sid == -4 and h3_bold is not None) else bold
+                    if is_bold is not None:
+                        rng.Font.Bold = is_bold
                         rng.Font.Italic = False
                     if color_int is not None:
                         rng.Font.Color = color_int
                     if align_val is not None:
                         rng.ParagraphFormat.Alignment = align_val
-                    sp_b = h1_space_before if sid == -2 else h2_space_before
-                    sp_a = h1_space_after if sid == -2 else h2_space_after
+                    sp_b = {-2: h1_space_before, -3: h2_space_before, -4: h3_space_before}[sid]
+                    sp_a = {-2: h1_space_after, -3: h2_space_after, -4: h3_space_after}[sid]
                     if sp_b is not None:
                         rng.ParagraphFormat.SpaceBefore = sp_b
                     if sp_a is not None:
@@ -964,18 +1012,21 @@ async def word_live_setup_heading_numbering(
 
                 if style_id == -2:
                     h1_applied += 1
-                else:
+                elif style_id == -3:
                     h2_applied += 1
+                else:
+                    h3_applied += 1
 
             # --- Apply list template via LinkedStyle propagation ---
-            # Apply list to FIRST H1 paragraph only. Because the template
-            # has LinkedStyle for Heading 1 and Heading 2, Word auto-applies
+            # Apply list to FIRST heading paragraph only. Because the template
+            # has LinkedStyle for Heading 1/2/3, Word auto-applies
             # the correct list level to ALL paragraphs with those styles.
             # This avoids per-paragraph Range issues (inflated Range.End
             # from comments/fields/bookmarks breaks per-paragraph approach).
-            if h1_paragraphs:
-                first_h1 = doc.Paragraphs(sorted(h1_paragraphs)[0])
-                first_h1.Range.ListFormat.ApplyListTemplateWithLevel(
+            anchor_list = h1_paragraphs or h2_paragraphs or h3_paragraphs
+            if anchor_list:
+                first_anchor = doc.Paragraphs(sorted(anchor_list)[0])
+                first_anchor.Range.ListFormat.ApplyListTemplateWithLevel(
                     ListTemplate=lt,
                     ContinuePreviousList=False,
                     DefaultListBehavior=1,
@@ -1017,11 +1068,19 @@ async def word_live_setup_heading_numbering(
                             stripped += 1
                             break
 
+            # Restore PageBreakBefore after style/list mutations
+            for para_idx, had_break in saved_page_breaks.items():
+                try:
+                    doc.Paragraphs(para_idx).Format.PageBreakBefore = had_break
+                except Exception:
+                    pass
+
         return json.dumps({
             "success": True,
             "document": doc.Name,
             "h1_applied": h1_applied,
             "h2_applied": h2_applied,
+            "h3_applied": h3_applied,
             "stripped": stripped,
             "restyle_failures": restyle_failures,
         })
@@ -1047,13 +1106,13 @@ async def word_live_replace_text(
     and textboxes) as well as the main body. When find_text or replace_text exceeds 250
     characters, automatically bypasses Word COM's 255-character Find & Replace limit using
     Range.Text assignment and chunking without raising 'String parameter too long'.
-    Supports Word special characters when use_wildcards=True: ^m (manual page break),
-    ^t (tab), ^p (paragraph mark), ^s (non-breaking space), and Word wildcard syntax.
+    Supports Word special characters: ^m (manual page break), ^t (tab), ^p (paragraph mark),
+    ^s (non-breaking space), ^l (soft line break), and Word wildcard syntax (with use_wildcards=True).
 
     Args:
         filename: Document name or path (None = active document).
-        find_text: Text to find (no 255-char limit on Windows). With use_wildcards=True, supports ^m, ^t, ^p, ^s and Word wildcards.
-        replace_text: Replacement text (no 255-char limit on Windows). Use "" to delete matches.
+        find_text: Text to find (no 255-char limit on Windows). Supports ^l (soft line break), and with use_wildcards=True supports ^m, ^t, ^p, ^s and Word wildcards.
+        replace_text: Replacement text (no 255-char limit on Windows). Supports ^l (soft line break). Use "" to delete matches.
         match_case: Case-sensitive search.
         match_whole_word: Match whole words only (ignored when use_wildcards=True).
         use_wildcards: Enable Word wildcards and special characters.
@@ -1063,13 +1122,18 @@ async def word_live_replace_text(
     Returns:
         JSON with count of replacements made.
     """
+    # Convert Word soft line break token (^l) to Chr(11) before control-char validation.
+    replace_text = replace_text.replace("^l", "\x0b")
+    if not use_wildcards:
+        find_text = find_text.replace("^l", "\x0b")
+
     # Reject control bytes (notably \x07 cell separator) that can corrupt
     # Find/Replace and have historically caused full-document data loss.
     # Runs before the platform branch so macOS is guarded too.
     from word_document_server.utils.text_safety import reject_control_chars
     try:
-        reject_control_chars("find_text", find_text)
-        reject_control_chars("replace_text", replace_text)
+        reject_control_chars("find_text", find_text, allow_soft_break=True)
+        reject_control_chars("replace_text", replace_text, allow_soft_break=True)
     except ValueError as e:
         return json.dumps({"error": str(e)})
 
@@ -1097,8 +1161,8 @@ async def word_live_replace_text(
         doc = find_document(app, filename)
 
         # Convert Word special characters to actual characters for rng.Text assignment
-        processed = replace_text.replace("^p", "\r").replace("^t", "\t").replace("^m", "\x0c").replace("^s", "\u00a0")
-        long_find = find_text.replace("^p", "\r").replace("^t", "\t").replace("^m", "\x0c").replace("^s", "\u00a0") if not use_wildcards else find_text
+        processed = replace_text.replace("^p", "\r").replace("^t", "\t").replace("^m", "\x0c").replace("^s", "\u00a0").replace("^l", "\x0b")
+        long_find = find_text.replace("^p", "\r").replace("^t", "\t").replace("^m", "\x0c").replace("^s", "\u00a0").replace("^l", "\x0b") if not use_wildcards else find_text
 
         def _replace_in_range(story_rng, remaining: int) -> int:
             if remaining <= 0:
@@ -1403,7 +1467,7 @@ async def word_live_add_table(
     cols: int = 2,
     position: str = "end",
     data: list = None,
-    style: str = "Table Grid",
+    style: Optional[str] = "Table Grid",
     autofit: str = "window",
     track_changes: bool = False,
 ) -> str:
@@ -1560,31 +1624,41 @@ async def word_live_format_table(
     cell_vertical_alignment: Optional[str] = None,
     cell_padding_pt: Optional[Dict[str, float]] = None,
     borders: Optional[Dict[str, Any]] = None,
+    operations: Optional[List[Dict[str, Any]]] = None,
+    suppress_screen_update: bool = True,
 ) -> str:
-    """[Windows only] Format a table in an open Word document via COM.
+    """[Windows only] Format one or more tables in an open Word document via COM.
 
-    Supports border removal/per-side control, repeating header rows, row page-break control,
-    cell vertical alignment, cell padding, cell formatting, column sizing, and table alignment.
+    Supports border removal/per-side control (excluding diagonal X-borders unless explicitly
+    requested), repeating header rows, row page-break control, cell vertical alignment,
+    cell padding, cell bold/alignment/shading (with row/col 0 wildcards), column sizing,
+    table alignment, and batch execution via `operations` in a single undo record.
     Use table_index=-1 for the last table, 1 for the first, etc.
 
     Args:
         filename: Document name or path (None = active document).
         table_index: 1-based table index, or -1 for the last table.
-        border_style: Border style for all edges: "none", "single", "double", "dotted",
-            "dashed", "thick". "none" removes all borders.
+        border_style: Border style for all standard edges (top, bottom, left, right, inside_h,
+            inside_v): "none", "single", "double", "dotted", "dashed", "thick".
+            "none" removes all borders; diagonal borders are cleared unless set in `borders`.
         cell_bold: List of [row, col, bold] entries (1-indexed) to set bold on cell text.
+            Row 0 = all rows, Col 0 = all cols.
         cell_alignment: List of [row, col, alignment] entries ("left", "center", "right", "justify").
             Row 0 = all rows, Col 0 = all cols.
         column_widths: List of column widths in points (1-indexed order).
         table_alignment: Table alignment on page: "left", "center", "right".
         cell_shading: List of [row, col, color_hex] entries. color_hex as "#RRGGBB".
+            Row 0 = all rows, Col 0 = all cols.
         autofit: "window", "content", or "fixed".
         repeat_header_rows: Optional list of 1-based row indices to mark HeadingFormat=True.
         allow_row_break_across_pages: Allow/prevent table rows splitting across pages (True/False).
         cell_vertical_alignment: Vertical alignment for all cells: "top", "center", or "bottom".
         cell_padding_pt: Dict of padding in points with optional keys "top", "bottom", "left", "right".
-        borders: Dict of per-side borders (`top`, `bottom`, `left`, `right`, `inside_h`, `inside_v`)
-            mapped to True (single), False (none), or a border style name.
+        borders: Dict of per-side borders (`top`, `bottom`, `left`, `right`, `inside_h`, `inside_v`,
+            `diagonal_down`, `diagonal_up`) mapped to True (single), False (none), or a border style name.
+        operations: Optional list of table formatting operation dicts for batch execution in one
+            undo record. Each dict may include `table_index` (default -1) and any formatting keys above.
+        suppress_screen_update: Temporarily disable `app.ScreenUpdating` during batch execution (default True).
 
     Returns:
         JSON with result info.
@@ -1604,14 +1678,6 @@ async def word_live_format_table(
         if doc.Tables.Count == 0:
             return json.dumps({"error": "Document has no tables"})
 
-        idx = table_index if table_index > 0 else doc.Tables.Count
-        if idx < 1 or idx > doc.Tables.Count:
-            return json.dumps({"error": f"Table index {table_index} out of range (1-{doc.Tables.Count})"})
-
-        tbl = doc.Tables(idx)
-        actions = []
-
-        # Border style constants
         BORDER_STYLES = {
             "none": 0,     # wdLineStyleNone
             "single": 1,   # wdLineStyleSingle
@@ -1620,161 +1686,217 @@ async def word_live_format_table(
             "dashed": 2,   # wdLineStyleDash
             "thick": 6,    # wdLineStyleThickThinSmallGap (thick)
         }
+        STANDARD_BORDER_IDS = (-1, -2, -3, -4, -5, -6)
+        DIAGONAL_BORDER_IDS = (-7, -8)  # wdBorderDiagonalDown, wdBorderDiagonalUp
+        SIDE_IDS = {
+            "top": -1, "left": -2, "bottom": -3, "right": -4,
+            "inside_h": -5, "inside_v": -6,
+            "diagonal_down": -7, "diagonal_up": -8,
+        }
+        AUTOFIT_MAP = {"window": 2, "content": 1, "fixed": 0}
+        TABLE_ALIGN = {"left": 0, "center": 1, "right": 2}
+        PARA_ALIGN = {"left": 0, "center": 1, "right": 2, "justify": 3}
+        VALIGN_MAP = {"top": 0, "center": 1, "bottom": 3}
+        PAD_ATTRS = {
+            "top": "TopPadding", "bottom": "BottomPadding",
+            "left": "LeftPadding", "right": "RightPadding",
+        }
 
-        BORDER_IDS = [-1, -2, -3, -4, -5, -6, -7, -8]  # top, left, bottom, right, horiz, vert, etc.
+        def _iter_cells(tbl, r: int, c: int):
+            rows_n, cols_n = tbl.Rows.Count, tbl.Columns.Count
+            if r == 0 and c == 0:
+                for ri in range(1, rows_n + 1):
+                    for ci in range(1, cols_n + 1):
+                        yield tbl.Cell(ri, ci)
+            elif r == 0:
+                if 1 <= c <= cols_n:
+                    for ri in range(1, rows_n + 1):
+                        yield tbl.Cell(ri, c)
+            elif c == 0:
+                if 1 <= r <= rows_n:
+                    for ci in range(1, cols_n + 1):
+                        yield tbl.Cell(r, ci)
+            elif 1 <= r <= rows_n and 1 <= c <= cols_n:
+                yield tbl.Cell(r, c)
 
-        with undo_record(app, "MCP: Format Table", doc):
-            # --- Borders ---
-            if border_style is not None:
-                style_val = BORDER_STYLES.get(border_style.lower())
+        def _apply_table_format(tbl, op: Dict[str, Any]) -> tuple[list[str], Optional[str]]:
+            actions = []
+            op_border_style = op.get("border_style")
+            op_borders = op.get("borders")
+            explicit_diagonals = set()
+
+            if op_border_style is not None:
+                style_val = BORDER_STYLES.get(op_border_style.lower())
                 if style_val is None:
-                    return json.dumps({"error": f"Unknown border_style: {border_style}. Use: {list(BORDER_STYLES.keys())}"})
-                for bid in BORDER_IDS:
+                    return actions, f"Unknown border_style: {op_border_style}. Use: {list(BORDER_STYLES.keys())}"
+                for bid in STANDARD_BORDER_IDS:
                     try:
                         tbl.Borders(bid).LineStyle = style_val
                     except Exception:
                         pass
-                actions.append(f"borders={border_style}")
+                actions.append(f"borders={op_border_style}")
 
-            # --- Autofit ---
-            if autofit is not None:
-                AUTOFIT = {"window": 2, "content": 1, "fixed": 0}  # wdAutoFitWindow=2, wdAutoFitContent=1, wdAutoFitFixed=0
-                af_val = AUTOFIT.get(autofit.lower())
+            op_autofit = op.get("autofit")
+            if op_autofit is not None:
+                af_val = AUTOFIT_MAP.get(op_autofit.lower())
                 if af_val is not None:
                     tbl.AutoFitBehavior(af_val)
-                    actions.append(f"autofit={autofit}")
+                    actions.append(f"autofit={op_autofit}")
 
-            # --- Table alignment ---
-            if table_alignment is not None:
-                ALIGN = {"left": 0, "center": 1, "right": 2}
-                al_val = ALIGN.get(table_alignment.lower())
+            op_talign = op.get("table_alignment")
+            if op_talign is not None:
+                al_val = TABLE_ALIGN.get(op_talign.lower())
                 if al_val is not None:
                     tbl.Rows.Alignment = al_val
-                    actions.append(f"table_alignment={table_alignment}")
+                    actions.append(f"table_alignment={op_talign}")
 
-            # --- Column widths ---
-            if column_widths is not None:
-                for ci, width in enumerate(column_widths):
+            op_widths = op.get("column_widths")
+            if op_widths is not None:
+                for ci, width in enumerate(op_widths):
                     if ci < tbl.Columns.Count:
                         tbl.Columns(ci + 1).Width = float(width)
-                actions.append(f"column_widths={column_widths}")
+                actions.append(f"column_widths={op_widths}")
 
-            # --- Cell bold ---
-            if cell_bold is not None:
-                for entry in cell_bold:
+            op_bold = op.get("cell_bold")
+            if op_bold is not None:
+                for entry in op_bold:
                     r, c, bold_val = int(entry[0]), int(entry[1]), bool(entry[2])
-                    if 1 <= r <= tbl.Rows.Count and 1 <= c <= tbl.Columns.Count:
-                        tbl.Cell(r, c).Range.Font.Bold = bold_val
-                actions.append(f"cell_bold={len(cell_bold)} cells")
+                    for cell in _iter_cells(tbl, r, c):
+                        cell.Range.Font.Bold = bold_val
+                actions.append(f"cell_bold={len(op_bold)} entries")
 
-            # --- Cell alignment ---
-            if cell_alignment is not None:
-                PARA_ALIGN = {"left": 0, "center": 1, "right": 2, "justify": 3}
-                for entry in cell_alignment:
+            op_calign = op.get("cell_alignment")
+            if op_calign is not None:
+                for entry in op_calign:
                     r, c, align = int(entry[0]), int(entry[1]), str(entry[2]).lower()
                     al = PARA_ALIGN.get(align, 0)
-                    if r == 0 and c == 0:
-                        # All cells
-                        for ri in range(1, tbl.Rows.Count + 1):
-                            for ci in range(1, tbl.Columns.Count + 1):
-                                tbl.Cell(ri, ci).Range.ParagraphFormat.Alignment = al
-                    elif r == 0:
-                        # Entire column
-                        for ri in range(1, tbl.Rows.Count + 1):
-                            tbl.Cell(ri, c).Range.ParagraphFormat.Alignment = al
-                    elif c == 0:
-                        # Entire row
-                        for ci in range(1, tbl.Columns.Count + 1):
-                            tbl.Cell(r, ci).Range.ParagraphFormat.Alignment = al
-                    else:
-                        if 1 <= r <= tbl.Rows.Count and 1 <= c <= tbl.Columns.Count:
-                            tbl.Cell(r, c).Range.ParagraphFormat.Alignment = al
-                actions.append(f"cell_alignment={len(cell_alignment)} entries")
+                    for cell in _iter_cells(tbl, r, c):
+                        cell.Range.ParagraphFormat.Alignment = al
+                actions.append(f"cell_alignment={len(op_calign)} entries")
 
-            # --- Cell shading ---
-            if cell_shading is not None:
-                for entry in cell_shading:
-                    r, c, color_hex = int(entry[0]), int(entry[1]), str(entry[2])
-                    # Convert #RRGGBB to Word BGR integer
-                    color_hex = color_hex.lstrip("#")
+            op_shading = op.get("cell_shading")
+            if op_shading is not None:
+                for entry in op_shading:
+                    r, c, color_hex = int(entry[0]), int(entry[1]), str(entry[2]).lstrip("#")
                     rr, gg, bb = int(color_hex[0:2], 16), int(color_hex[2:4], 16), int(color_hex[4:6], 16)
                     bgr = bb * 65536 + gg * 256 + rr
+                    for cell in _iter_cells(tbl, r, c):
+                        cell.Shading.BackgroundPatternColor = bgr
+                actions.append(f"cell_shading={len(op_shading)} entries")
 
-                    def shade_cell(row_i, col_i):
-                        tbl.Cell(row_i, col_i).Shading.BackgroundPatternColor = bgr
-
-                    if r == 0 and c == 0:
-                        for ri in range(1, tbl.Rows.Count + 1):
-                            for ci in range(1, tbl.Columns.Count + 1):
-                                shade_cell(ri, ci)
-                    elif r == 0:
-                        for ri in range(1, tbl.Rows.Count + 1):
-                            shade_cell(ri, c)
-                    elif c == 0:
-                        for ci in range(1, tbl.Columns.Count + 1):
-                            shade_cell(r, ci)
-                    else:
-                        if 1 <= r <= tbl.Rows.Count and 1 <= c <= tbl.Columns.Count:
-                            shade_cell(r, c)
-                actions.append(f"cell_shading={len(cell_shading)} entries")
-
-            # --- Per-side borders ---
-            if borders is not None:
-                SIDE_IDS = {
-                    "top": -1, "left": -2, "bottom": -3, "right": -4,
-                    "inside_h": -5, "inside_v": -6,
-                }
-                for side, spec in borders.items():
+            if op_borders is not None:
+                for side, spec in op_borders.items():
                     bid = SIDE_IDS.get(side.lower())
                     if bid is None:
                         continue
-                    if isinstance(spec, bool):
-                        ls = 1 if spec else 0
-                    else:
-                        ls = BORDER_STYLES.get(str(spec).lower(), 1)
+                    if bid in DIAGONAL_BORDER_IDS:
+                        explicit_diagonals.add(bid)
+                    ls = (1 if spec else 0) if isinstance(spec, bool) else BORDER_STYLES.get(str(spec).lower(), 1)
                     try:
                         tbl.Borders(bid).LineStyle = ls
                     except Exception:
                         pass
-                actions.append(f"borders_sides={list(borders.keys())}")
+                actions.append(f"borders_sides={list(op_borders.keys())}")
 
-            # --- Repeat header rows ---
-            if repeat_header_rows is not None:
-                for r_idx in repeat_header_rows:
+            # Ensure diagonal X-borders stay off unless explicitly requested in `borders`
+            if op_border_style is not None or op_borders is not None:
+                for did in DIAGONAL_BORDER_IDS:
+                    if did not in explicit_diagonals:
+                        try:
+                            tbl.Borders(did).LineStyle = 0
+                        except Exception:
+                            pass
+
+            op_repeat = op.get("repeat_header_rows")
+            if op_repeat is not None:
+                for r_idx in op_repeat:
                     if 1 <= int(r_idx) <= tbl.Rows.Count:
                         tbl.Rows(int(r_idx)).HeadingFormat = -1
-                actions.append(f"repeat_header_rows={repeat_header_rows}")
+                actions.append(f"repeat_header_rows={op_repeat}")
 
-            # --- Allow row break across pages ---
-            if allow_row_break_across_pages is not None:
-                val = -1 if allow_row_break_across_pages else 0
+            op_break = op.get("allow_row_break_across_pages")
+            if op_break is not None:
+                val = -1 if op_break else 0
                 try:
                     tbl.Rows.AllowBreakAcrossPages = val
                 except Exception:
                     for r_idx in range(1, tbl.Rows.Count + 1):
                         tbl.Rows(r_idx).AllowBreakAcrossPages = val
-                actions.append(f"allow_row_break_across_pages={bool(allow_row_break_across_pages)}")
+                actions.append(f"allow_row_break_across_pages={bool(op_break)}")
 
-            # --- Cell vertical alignment ---
-            if cell_vertical_alignment is not None:
-                VALIGN = {"top": 0, "center": 1, "bottom": 3}  # wdCellAlignVerticalTop/Center/Bottom
-                va = VALIGN.get(cell_vertical_alignment.lower())
+            op_valign = op.get("cell_vertical_alignment")
+            if op_valign is not None:
+                va = VALIGN_MAP.get(op_valign.lower())
                 if va is None:
-                    return json.dumps({"error": f"Invalid cell_vertical_alignment '{cell_vertical_alignment}'. Use: top, center, bottom"})
+                    return actions, f"Invalid cell_vertical_alignment '{op_valign}'. Use: top, center, bottom"
                 tbl.Range.Cells.VerticalAlignment = va
-                actions.append(f"cell_vertical_alignment={cell_vertical_alignment}")
+                actions.append(f"cell_vertical_alignment={op_valign}")
 
-            # --- Cell padding (pt) ---
-            if cell_padding_pt is not None:
-                pad_attrs = {
-                    "top": "TopPadding", "bottom": "BottomPadding",
-                    "left": "LeftPadding", "right": "RightPadding",
-                }
-                for k, v in cell_padding_pt.items():
-                    attr = pad_attrs.get(k.lower())
+            op_pad = op.get("cell_padding_pt")
+            if op_pad is not None:
+                for k, v in op_pad.items():
+                    attr = PAD_ATTRS.get(k.lower())
                     if attr and v is not None:
                         setattr(tbl, attr, float(v))
-                actions.append(f"cell_padding_pt={cell_padding_pt}")
+                actions.append(f"cell_padding_pt={op_pad}")
+
+            return actions, None
+
+        if operations is not None:
+            if not isinstance(operations, list) or not operations:
+                return json.dumps({"error": "operations must be a non-empty list of dicts"})
+            results = []
+            with undo_record(app, "MCP: Batch Format Table", doc):
+                if suppress_screen_update:
+                    app.ScreenUpdating = False
+                try:
+                    total_tables = doc.Tables.Count
+                    for i, op in enumerate(operations):
+                        op_idx = int(op.get("table_index", -1))
+                        idx = op_idx if op_idx > 0 else total_tables
+                        if idx < 1 or idx > total_tables:
+                            return json.dumps({"error": f"operations[{i}] table_index {op_idx} out of range (1-{total_tables})"})
+                        tbl = doc.Tables(idx)
+                        actions, err = _apply_table_format(tbl, op)
+                        if err:
+                            return json.dumps({"error": err})
+                        results.append({"table_index": idx, "actions": actions})
+                finally:
+                    if suppress_screen_update:
+                        app.ScreenUpdating = True
+
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "operations_executed": len(operations),
+                "tables_formatted": len(results),
+                "results": results,
+            })
+
+        idx = table_index if table_index > 0 else doc.Tables.Count
+        if idx < 1 or idx > doc.Tables.Count:
+            return json.dumps({"error": f"Table index {table_index} out of range (1-{doc.Tables.Count})"})
+
+        tbl = doc.Tables(idx)
+        single_op = {
+            "border_style": border_style,
+            "cell_bold": cell_bold,
+            "cell_alignment": cell_alignment,
+            "column_widths": column_widths,
+            "table_alignment": table_alignment,
+            "cell_shading": cell_shading,
+            "autofit": autofit,
+            "repeat_header_rows": repeat_header_rows,
+            "allow_row_break_across_pages": allow_row_break_across_pages,
+            "cell_vertical_alignment": cell_vertical_alignment,
+            "cell_padding_pt": cell_padding_pt,
+            "borders": borders,
+        }
+
+        with undo_record(app, "MCP: Format Table", doc):
+            actions, err = _apply_table_format(tbl, single_op)
+            if err:
+                return json.dumps({"error": err})
 
         return json.dumps(
             {
@@ -2278,11 +2400,15 @@ async def word_live_insert_image(
     border_width_pt: float = None,
     border_color: str = None,
     link_to_file: bool = False,
+    own_paragraph: bool = True,
 ) -> str:
     """[Windows only] Insert an image into an open Word document.
 
     The image can be placed at a specific paragraph, at the start or end,
-    or at a character offset position.
+    or at a character offset position. When `paragraph_index` points to a
+    non-empty paragraph and `own_paragraph=True` (default), a new paragraph is
+    inserted above it so the image sits on its own paragraph instead of inline
+    with the existing paragraph text.
 
     Args:
         filename: Document name or path (None = active document).
@@ -2301,6 +2427,8 @@ async def word_live_insert_image(
         border_width_pt: Border line width in points (e.g. 1.0, 2.0). Default: 1.0.
         border_color: Border color as "#RRGGBB" hex string. Default: black (#000000).
         link_to_file: If True, links to the file instead of embedding it.
+        own_paragraph: When True (default) and `paragraph_index` points to a non-empty paragraph,
+            insert a dedicated paragraph above it so the image does not merge with existing text.
 
     Returns:
         JSON with image insertion result.
@@ -2325,12 +2453,15 @@ async def word_live_insert_image(
         doc = find_document(app, filename)
 
         # Determine insertion range
+        has_text = False
         if paragraph_index is not None:
             if paragraph_index < 1 or paragraph_index > doc.Paragraphs.Count:
                 return json.dumps({
                     "error": f"paragraph_index {paragraph_index} out of range (1-{doc.Paragraphs.Count})"
                 })
-            rng = doc.Paragraphs(paragraph_index).Range
+            target_para = doc.Paragraphs(paragraph_index)
+            has_text = bool((target_para.Range.Text or "").rstrip("\r\x07").strip())
+            rng = target_para.Range
             rng.Collapse(1)  # wdCollapseStart
         elif position == "start":
             rng = doc.Range(0, 0)
@@ -2386,6 +2517,12 @@ async def word_live_insert_image(
         ALIGN_MAP = {"left": 0, "center": 1, "right": 2}
 
         with undo_record(app, "MCP: Insert Image", doc):
+            created_own_paragraph = False
+            if paragraph_index is not None and own_paragraph and has_text:
+                rng.InsertParagraphBefore()
+                rng.Collapse(1)  # wdCollapseStart
+                created_own_paragraph = True
+
             inline_shape = rng.InlineShapes.AddPicture(
                 FileName=abs_path,
                 LinkToFile=link_to_file,
@@ -2495,6 +2632,7 @@ async def word_live_insert_image(
             "wrapping": result_wrapping,
             "border": border_style or "none",
             "linked": link_to_file,
+            "own_paragraph": created_own_paragraph,
         }, ensure_ascii=False)
 
     except Exception as e:

@@ -359,7 +359,7 @@ def _compact_item(info: dict, fields: Optional[List[str]] = None, omit_defaults:
             if k == "index" or k in explicit:
                 filtered[k] = v
                 continue
-            if v is None or v == "" or v == 0 or (k == "style" and v == "Normal"):
+            if v is None or v == "" or v == 0 or v == [] or (k == "style" and v == "Normal"):
                 continue
             filtered[k] = v
     else:
@@ -386,9 +386,11 @@ async def word_live_get_paragraph_format(
     broken list formatting, wrong styles, or inconsistent fonts.
 
     Supports token-efficient filtering via `fields`, `omit_defaults=True` (omits None, False,
-    0, 0.0, "", and style=="Normal" unless listed in `fields`), and `text_preview_chars`.
-    Table cell metadata (`in_table`, `table_index`, `row`, `col`, `is_row_end_mark`) is
-    included when `include_table_info=True` or automatically when a cell mark (`\\u0007`) is present.
+    0, 0.0, "", [], and style=="Normal" unless listed in `fields`), and `text_preview_chars`.
+    Includes ruler properties (`left_indent_pt`, `first_line_indent_pt`, custom `tab_stops`),
+    accurate list numbering styles (`list_type`), and table cell metadata (`in_table`,
+    `table_index`, `row`, `col`, `is_row_end_mark`) when `include_table_info=True` or
+    automatically when a cell mark (`\\u0007`) is present.
 
     Args:
         filename: Document name or path (None = active document).
@@ -477,7 +479,29 @@ async def word_live_get_paragraph_format(
                 "keep_with_next": bool(fmt.KeepWithNext),
                 "keep_together": bool(fmt.KeepTogether),
                 "left_indent_pt": fmt.LeftIndent if getattr(fmt, "LeftIndent", None) not in (None, 9999999) else 0.0,
+                "first_line_indent_pt": fmt.FirstLineIndent if getattr(fmt, "FirstLineIndent", None) not in (None, 9999999) else 0.0,
             }
+
+            # Custom tab stops
+            TAB_ALIGN_NAMES = {0: "left", 1: "center", 2: "right", 3: "decimal", 4: "bar", 6: "list"}
+            TAB_LEADER_NAMES = {0: "none", 1: "dots", 2: "dashes", 3: "lines", 4: "heavy", 5: "middle_dot"}
+            tab_stops = []
+            try:
+                ts_col = getattr(fmt, "TabStops", None)
+                if ts_col is not None:
+                    ts_count = getattr(ts_col, "Count", None)
+                    ts_items = (ts_col(ti) for ti in range(1, ts_count + 1)) if isinstance(ts_count, int) else ts_col
+                    for ts in ts_items:
+                        if not getattr(ts, "CustomTab", True):
+                            continue
+                        tab_stops.append({
+                            "position_pt": float(ts.Position),
+                            "alignment": TAB_ALIGN_NAMES.get(ts.Alignment, str(ts.Alignment)),
+                            "leader": TAB_LEADER_NAMES.get(ts.Leader, str(ts.Leader)),
+                        })
+            except Exception:
+                pass
+            info["tab_stops"] = tab_stops
 
             try:
                 col_val = rng.Font.Color
@@ -488,13 +512,33 @@ async def word_live_get_paragraph_format(
             except Exception:
                 pass
 
-            # List info
+            # List info (resolve WdListNumberStyle first so outline/multilevel Arabic is not misclassified)
+            WD_LIST_TYPE = {
+                1: "list_num_only", 2: "bullet", 3: "simple_number",
+                4: "outline_number", 5: "mixed_number", 6: "picture_bullet",
+            }
+            WD_NUMBER_STYLE = {
+                0: "arabic", 1: "upper_roman", 2: "lower_roman",
+                3: "upper_letter", 4: "lower_letter", 23: "bullet", 255: "none",
+            }
             try:
                 lf = rng.ListFormat
                 if lf.ListType > 0:
-                    info["list_type"] = {1: "bullet", 2: "simple_number", 3: "upper_roman",
-                                          4: "lower_roman", 5: "upper_letter", 6: "lower_letter"
-                                          }.get(lf.ListType, f"type_{lf.ListType}")
+                    if lf.ListType == 2:
+                        detected_type = "bullet"
+                    elif lf.ListType == 6:
+                        detected_type = "picture_bullet"
+                    else:
+                        detected_type = None
+                        try:
+                            ns = lf.ListTemplate.ListLevels(lf.ListLevelNumber).NumberStyle
+                            if isinstance(ns, int) and ns in WD_NUMBER_STYLE:
+                                detected_type = WD_NUMBER_STYLE[ns]
+                        except Exception:
+                            pass
+                        if detected_type is None:
+                            detected_type = WD_LIST_TYPE.get(lf.ListType, f"type_{lf.ListType}")
+                    info["list_type"] = detected_type
                     info["list_level"] = lf.ListLevelNumber
                     info["list_string"] = lf.ListString
             except Exception:
@@ -712,12 +756,14 @@ async def word_live_find_text(
 
         matches = []
         partial_errors = []
-        rng = doc.Content.Duplicate
-        rng.Find.ClearFormatting()
+        search_rng = doc.Content.Duplicate
+        search_rng.Find.ClearFormatting()
+        doc_end = _safe_attr(doc.Content, "End", -1)
+        prev_end = -1
 
         while len(matches) < max_results:
             try:
-                found = rng.Find.Execute(
+                found = search_rng.Find.Execute(
                     FindText=search_text,
                     MatchCase=match_case,
                     MatchWholeWord=whole_word if not use_wildcards else False,
@@ -731,29 +777,38 @@ async def word_live_find_text(
             if not found:
                 break
 
-            match_start = _safe_attr(rng, "Start", -1)
-            match_end = _safe_attr(rng, "End", -1)
+            found_start = _safe_attr(search_rng, "Start", -1)
+            found_end = _safe_attr(search_rng, "End", -1)
+            if not isinstance(found_end, int) or found_end <= prev_end:
+                break
+            prev_end = found_end
 
             try:
-                context_rng = rng.Duplicate
-                content_end = _safe_attr(doc.Content, "End", match_end)
-                context_start = max(0, match_start - context_chars) if match_start >= 0 else 0
-                context_end = min(content_end, match_end + context_chars) if match_end >= 0 else context_chars
+                context_rng = search_rng.Duplicate
+                content_end = _safe_attr(doc.Content, "End", found_end)
+                context_start = max(0, found_start - context_chars) if found_start >= 0 else 0
+                context_end = min(content_end, found_end + context_chars) if found_end >= 0 else context_chars
                 context_rng.SetRange(context_start, context_end)
                 context_text = _safe_attr(context_rng, "Text", "<unreadable>")
             except Exception as e:
                 context_text = f"<context unavailable: {e}>"
 
             matches.append({
-                "start": match_start,
-                "end": match_end,
-                "text": _safe_attr(rng, "Text", "<unreadable>"),
+                "start": found_start,
+                "end": found_end,
+                "text": _safe_attr(search_rng, "Text", "<unreadable>"),
                 "context": context_text,
             })
 
+            cur_doc_end = _safe_attr(doc.Content, "End", doc_end)
+            if not isinstance(cur_doc_end, int) or cur_doc_end < 0:
+                cur_doc_end = doc_end
+            if isinstance(cur_doc_end, int) and cur_doc_end >= 0 and found_end >= cur_doc_end:
+                break
+
             # Move past current match — guard against transient COM failures
             try:
-                rng.SetRange(match_end if match_end >= 0 else rng.End, doc.Content.End)
+                search_rng.SetRange(found_end, cur_doc_end)
             except Exception as e:
                 partial_errors.append(f"advance past match failed: {e}")
                 break

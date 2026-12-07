@@ -1195,6 +1195,362 @@ class TestLiveAcademicTools(unittest.TestCase):
         self.assertEqual(deleted_order, [3, 1])
         self.assertEqual(r_del["remaining_shapes"], 1)
 
+    def test_format_table_diagonal_exclusion_cell_bold_wildcards_and_batch(self):
+        app, doc = self._mock_com()
+        app.ScreenUpdating = True
+
+        def _make_tbl():
+            t = MagicMock()
+            t.Rows = MagicMock()
+            t.Rows.Count = 2
+            t.Columns = MagicMock()
+            t.Columns.Count = 2
+            cells = {(r, c): MagicMock() for r in (1, 2) for c in (1, 2)}
+            t.Cell.side_effect = lambda r, c: cells[(r, c)]
+            bmap = {bid: SimpleNamespace(LineStyle=99) for bid in (-1, -2, -3, -4, -5, -6, -7, -8)}
+            t.Borders.side_effect = lambda bid: bmap[bid]
+            t._cells = cells
+            t._bmap = bmap
+            return t
+
+        t1, t2 = _make_tbl(), _make_tbl()
+        doc.Tables = MagicMock()
+        doc.Tables.Count = 2
+        doc.Tables.side_effect = lambda idx: t1 if idx == 1 else t2
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record") as mock_undo:
+            r_single = _call_tool(live_tools.word_live_format_table(
+                table_index=1,
+                border_style="single",
+                cell_bold=[[1, 0, True], [0, 2, False]],
+            ))
+            self.assertTrue(r_single.get("success"), r_single)
+            for bid in (-1, -2, -3, -4, -5, -6):
+                self.assertEqual(t1._bmap[bid].LineStyle, 1)
+            self.assertEqual(t1._bmap[-7].LineStyle, 0)
+            self.assertEqual(t1._bmap[-8].LineStyle, 0)
+            self.assertTrue(t1._cells[(1, 1)].Range.Font.Bold)
+            self.assertFalse(t1._cells[(1, 2)].Range.Font.Bold)
+            self.assertFalse(t1._cells[(2, 2)].Range.Font.Bold)
+
+            r_diag = _call_tool(live_tools.word_live_format_table(
+                table_index=1,
+                border_style="single",
+                borders={"diagonal_down": True},
+            ))
+            self.assertTrue(r_diag.get("success"), r_diag)
+            self.assertEqual(t1._bmap[-7].LineStyle, 1)
+            self.assertEqual(t1._bmap[-8].LineStyle, 0)
+
+            mock_undo.reset_mock()
+            r_batch = _call_tool(live_tools.word_live_format_table(
+                operations=[
+                    {"table_index": 1, "cell_bold": [[0, 0, True]]},
+                    {"table_index": 2, "border_style": "none"},
+                ],
+                suppress_screen_update=True,
+            ))
+
+        self.assertTrue(r_batch.get("success"), r_batch)
+        self.assertEqual(r_batch["operations_executed"], 2)
+        self.assertEqual(r_batch["tables_formatted"], 2)
+        mock_undo.assert_called_once_with(app, "MCP: Batch Format Table", doc)
+        self.assertTrue(app.ScreenUpdating)
+        self.assertTrue(all(c.Range.Font.Bold is True for c in t1._cells.values()))
+        self.assertTrue(all(b.LineStyle == 0 for b in t2._bmap.values()))
+
+    def test_find_text_advances_range_and_stops_on_non_advancing_end(self):
+        from word_document_server.tools import live_read_tools
+
+        app, doc = self._mock_com()
+        full_text = "alpha target one and target two"
+        doc.Content.End = len(full_text)
+
+        def _make_search_rng(hits):
+            sr = MagicMock()
+            sr._idx = 0
+            sr._set_calls = []
+
+            def _exec(**kwargs):
+                self.assertEqual(kwargs.get("Wrap"), 0)
+                if sr._idx >= len(hits):
+                    return False
+                s, e = hits[sr._idx]
+                sr._idx += 1
+                sr.Start = s
+                sr.End = e
+                sr.Text = full_text[s:e]
+                return True
+
+            def _set_range(s, e):
+                sr._set_calls.append((s, e))
+
+            sr.Find.Execute.side_effect = _exec
+            sr.SetRange.side_effect = _set_range
+            sr.Duplicate = MagicMock()
+            sr.Duplicate.Text = "ctx"
+            return sr
+
+        sr_ok = _make_search_rng([(6, 12), (21, 27)])
+        doc.Content.Duplicate = sr_ok
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc):
+            r_ok = _call_tool(live_read_tools.word_live_find_text(search_text="target"))
+
+        self.assertTrue(r_ok.get("success"), r_ok)
+        self.assertEqual(r_ok["match_count"], 2)
+        self.assertEqual([(m["start"], m["end"]) for m in r_ok["matches"]], [(6, 12), (21, 27)])
+        self.assertEqual(sr_ok._set_calls, [(12, len(full_text)), (27, len(full_text))])
+
+        # Simulate Find returning the same match repeatedly — must break on found_end <= prev_end
+        sr_stuck = _make_search_rng([(6, 12), (6, 12), (6, 12)])
+        doc.Content.Duplicate = sr_stuck
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc):
+            r_stuck = _call_tool(live_read_tools.word_live_find_text(search_text="target", max_results=10))
+
+        self.assertTrue(r_stuck.get("success"), r_stuck)
+        self.assertEqual(r_stuck["match_count"], 1)
+
+    def test_get_paragraph_format_ruler_tab_stops_and_list_type(self):
+        from word_document_server.tools import live_read_tools
+
+        app, doc = self._mock_com()
+
+        def _make_ruler_para(text, first_line=0.0, tabs=None, list_type=0, num_style=None, list_level=1, list_str=""):
+            p = MagicMock()
+            p.Range.Text = text
+            p.Range.Start = 0
+            p.Range.End = len(text)
+            p.Range.Style = "Normal"
+            p.Range.Font.Name = "Times New Roman"
+            p.Range.Font.Size = 12
+            p.Range.Font.Bold = False
+            p.Range.Font.Italic = False
+            p.Range.Font.Color = 0
+            p.Range.HighlightColorIndex = 0
+            p.Range.Information.return_value = False
+            p.Range.Cells.Count = 0
+            p.Format = SimpleNamespace(
+                Alignment=0, SpaceBefore=0.0, SpaceAfter=0.0,
+                LineSpacing=12.0, LineSpacingRule=0,
+                PageBreakBefore=False, KeepWithNext=False, KeepTogether=False,
+                LeftIndent=0.0, FirstLineIndent=first_line,
+                TabStops=tabs if tabs is not None else [],
+            )
+            lf = MagicMock()
+            lf.ListType = list_type
+            lf.ListLevelNumber = list_level
+            lf.ListString = list_str
+            if num_style is not None:
+                lf.ListTemplate.ListLevels.return_value = SimpleNamespace(NumberStyle=num_style)
+            p.Range.ListFormat = lf
+            return p
+
+        tabs_p1 = [
+            SimpleNamespace(CustomTab=True, Position=72.0, Alignment=2, Leader=1),
+            SimpleNamespace(CustomTab=False, Position=36.0, Alignment=0, Leader=0),
+        ]
+        p1 = _make_ruler_para("BAB 1 Pendahuluan\r", first_line=-21.26, tabs=tabs_p1, list_type=4, num_style=0, list_level=1, list_str="BAB 1")
+        p2 = _make_ruler_para("Subbab\r", first_line=0.0, tabs=[], list_type=4, num_style=0, list_level=2, list_str="1.1")
+        p3 = _make_ruler_para("Roman\r", first_line=0.0, tabs=[], list_type=4, num_style=2, list_level=1, list_str="i.")
+        p4 = _make_ruler_para("Bullet\r", list_type=2, list_str="-")
+
+        doc.Paragraphs = MagicMock()
+        doc.Paragraphs.Count = 4
+        doc.Paragraphs.side_effect = lambda idx: SimpleNamespace(Range=SimpleNamespace(Start=idx, End=idx))
+        doc.Range.side_effect = lambda s, e: SimpleNamespace(Paragraphs=[p1, p2, p3, p4][s - 1:e])
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc):
+            r_full = _call_tool(live_read_tools.word_live_get_paragraph_format(start_paragraph=1, end_paragraph=4))
+            r_omit = _call_tool(live_read_tools.word_live_get_paragraph_format(
+                start_paragraph=2, end_paragraph=2, omit_defaults=True,
+            ))
+
+        self.assertTrue(r_full.get("success"), r_full)
+        it1, it2, it3, it4 = r_full["paragraphs"]
+        self.assertAlmostEqual(it1["first_line_indent_pt"], -21.26, places=2)
+        self.assertEqual(it1["tab_stops"], [{"position_pt": 72.0, "alignment": "right", "leader": "dots"}])
+        self.assertEqual(it1["list_type"], "arabic")
+        self.assertEqual(it2["list_type"], "arabic")
+        self.assertEqual(it3["list_type"], "lower_roman")
+        self.assertEqual(it4["list_type"], "bullet")
+        self.assertNotIn("first_line_indent_pt", r_omit["paragraphs"][0])
+        self.assertNotIn("tab_stops", r_omit["paragraphs"][0])
+
+    def test_soft_line_break_in_insert_and_replace_and_reject_x07(self):
+        app, doc = self._mock_com()
+        doc.TrackRevisions = False
+        doc.Content.End = 20
+
+        end_rng = MagicMock()
+        doc.Range.return_value = end_rng
+
+        story_rng = MagicMock()
+        story_rng.StoryType = 1
+        story_rng.NextStoryRange = None
+        story_rng.ShapeRange.Count = 0
+        dup = MagicMock()
+        dup.Start = 2
+        dup.End = 6
+        dup.Find.Execute.side_effect = [True, False]
+        story_rng.Duplicate = dup
+        doc.StoryRanges = [story_rng]
+        doc.Shapes = []
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_ins = _call_tool(live_tools.word_live_insert_text(text="Baris 1^lBaris 2", position="end"))
+            r_rep = _call_tool(live_tools.word_live_replace_text(find_text="A^lB", replace_text="C^lD"))
+            r_bad_ins = _call_tool(live_tools.word_live_insert_text(text="Bad^l\x07"))
+            r_bad_rep = _call_tool(live_tools.word_live_replace_text(find_text="ok", replace_text="Bad^l\x07"))
+
+        self.assertTrue(r_ins.get("success"), r_ins)
+        end_rng.InsertAfter.assert_called_once_with("Baris 1\x0bBaris 2")
+        self.assertTrue(r_rep.get("success"), r_rep)
+        self.assertEqual(dup.Find.Execute.call_args_list[0].kwargs["FindText"], "A\x0bB")
+        self.assertEqual(dup.Text, "C\x0bD")
+        self.assertIn("0x7", r_bad_ins["error"])
+        self.assertIn("0x7", r_bad_rep["error"])
+
+    def test_setup_heading_numbering_h3_trailing_and_page_break_restore(self):
+        app, doc = self._mock_com()
+        p1 = _make_para("BAB 1 Pendahuluan\r", style_name="Heading 1")
+        p1.Format.PageBreakBefore = True
+        p2 = _make_para("1.1 Latar Belakang\r", style_name="Heading 2")
+        p2.Format.PageBreakBefore = False
+        p3 = _make_para("1.1.1 Konteks\r", style_name="Heading 3")
+        p3.Format.PageBreakBefore = True
+
+        paras = {1: p1, 2: p2, 3: p3}
+        doc.Paragraphs = MagicMock()
+        doc.Paragraphs.Count = 3
+        doc.Paragraphs.side_effect = lambda idx: paras[idx]
+
+        def _fake_apply_lt(**kwargs):
+            # Simulate Word clearing PageBreakBefore during ApplyListTemplateWithLevel
+            p1.Format.PageBreakBefore = False
+            p3.Format.PageBreakBefore = False
+
+        p1.Range.ListFormat.ApplyListTemplateWithLevel.side_effect = _fake_apply_lt
+
+        styles = {-2: MagicMock(), -3: MagicMock(), -4: MagicMock()}
+        doc.Styles.side_effect = lambda sid: styles[sid]
+
+        levels = {1: MagicMock(), 2: MagicMock(), 3: MagicMock()}
+        lt = MagicMock()
+        lt.ListLevels.side_effect = lambda lvl: levels[lvl]
+        doc.ListTemplates.Add.return_value = lt
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            res = _call_tool(live_tools.word_live_setup_heading_numbering(
+                h1_paragraphs=[1],
+                h2_paragraphs=[2],
+                h3_paragraphs=[3],
+                h1_number_format="BAB %1",
+                h3_number_format="%1.%2.%3",
+                h3_font_size=11.0,
+                h3_bold=False,
+                h3_space_before=6.0,
+                h3_space_after=3.0,
+                trailing_character="none",
+            ))
+
+        self.assertTrue(res.get("success"), res)
+        self.assertEqual(res["h1_applied"], 1)
+        self.assertEqual(res["h2_applied"], 1)
+        self.assertEqual(res["h3_applied"], 1)
+        self.assertEqual(styles[-4].Font.Size, 11.0)
+        self.assertFalse(styles[-4].Font.Bold)
+        self.assertEqual(styles[-4].ParagraphFormat.SpaceBefore, 6.0)
+        self.assertEqual(styles[-4].ParagraphFormat.SpaceAfter, 3.0)
+        self.assertFalse(styles[-4].ParagraphFormat.KeepWithNext)
+        for lvl_idx in (1, 2, 3):
+            self.assertEqual(levels[lvl_idx].TrailingCharacter, 2)
+            self.assertEqual(levels[lvl_idx].TextPosition, 0)
+            self.assertEqual(levels[lvl_idx].TabPosition, 0)
+        self.assertEqual(levels[3].NumberFormat, "%1.%2.%3")
+        self.assertEqual(levels[3].LinkedStyle, "Heading 3")
+        self.assertTrue(p1.Format.PageBreakBefore)
+        self.assertFalse(p2.Format.PageBreakBefore)
+        self.assertTrue(p3.Format.PageBreakBefore)
+
+    def test_v21_add_table_style_none_and_insert_image_own_paragraph(self):
+        import os
+        import tempfile
+        from fastmcp import FastMCP
+        import word_document_server.main as srv_main
+
+        # Verify FastMCP schema allows null for word_live_add_table(style=None)
+        orig_mcp = srv_main.mcp
+        try:
+            test_mcp = FastMCP("test-schema")
+            srv_main.mcp = test_mcp
+            srv_main.register_tools()
+            tools = {t.name: t for t in asyncio.run(test_mcp.list_tools())}
+            style_schema = tools["word_live_add_table"].parameters["properties"]["style"]
+            self.assertEqual(style_schema.get("default"), "Table Grid")
+            any_of_types = [x.get("type") for x in style_schema.get("anyOf", [])]
+            self.assertIn("null", any_of_types)
+        finally:
+            srv_main.mcp = orig_mcp
+
+        app, doc = self._mock_com()
+        doc.Content.End = 20
+        doc.Tables = MagicMock()
+        doc.Tables.__iter__.return_value = iter([])
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_tbl = _call_tool(live_tools.word_live_add_table(rows=2, cols=2, style=None))
+
+        self.assertTrue(r_tbl.get("success"), r_tbl)
+        self.assertIsNone(r_tbl["style"])
+        doc.Styles.assert_not_called()
+
+        # Verify own_paragraph=True inserts dedicated paragraph before non-empty target paragraph
+        p_text = _make_para("Paragraf teks\r")
+        p_empty = _make_para("\r")
+        p_text.Range.InlineShapes.AddPicture.return_value = SimpleNamespace(Width=144.0, Height=96.0)
+        p_empty.Range.InlineShapes.AddPicture.return_value = SimpleNamespace(Width=144.0, Height=96.0)
+        doc.Paragraphs = MagicMock()
+        doc.Paragraphs.Count = 2
+        doc.Paragraphs.side_effect = lambda idx: p_text if idx == 1 else p_empty
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            img_path = tf.name
+        try:
+            with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+                 patch("word_document_server.core.word_com.find_document", return_value=doc), \
+                 patch("word_document_server.core.word_com.undo_record"):
+                r_own = _call_tool(live_tools.word_live_insert_image(
+                    image_path=img_path, paragraph_index=1, own_paragraph=True,
+                ))
+                r_inline = _call_tool(live_tools.word_live_insert_image(
+                    image_path=img_path, paragraph_index=1, own_paragraph=False,
+                ))
+                r_empty = _call_tool(live_tools.word_live_insert_image(
+                    image_path=img_path, paragraph_index=2, own_paragraph=True,
+                ))
+        finally:
+            os.unlink(img_path)
+
+        self.assertTrue(r_own.get("success"), r_own)
+        self.assertTrue(r_own["own_paragraph"])
+        p_text.Range.InsertParagraphBefore.assert_called_once()
+        self.assertTrue(r_inline.get("success"), r_inline)
+        self.assertFalse(r_inline["own_paragraph"])
+        self.assertTrue(r_empty.get("success"), r_empty)
+        self.assertFalse(r_empty["own_paragraph"])
+        p_empty.Range.InsertParagraphBefore.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
