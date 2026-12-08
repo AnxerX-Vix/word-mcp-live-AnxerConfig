@@ -1,6 +1,6 @@
 # Tool Reference
 
-Complete list of all 129 tools provided by word-mcp-live.
+Complete list of all 130 tools provided by word-mcp-live.
 
 ---
 
@@ -169,7 +169,7 @@ These work on Windows, macOS, and Linux using python-docx. The document file mus
 
 These require Microsoft Word to be running, on Windows (COM automation) or macOS (JXA). They operate on documents **currently open in Word**. On Windows, every tool call is a single Ctrl+Z entry in Word's undo stack.
 
-32 of the 54 live tools work on macOS. These 22 are **Windows only**: `word_live_insert_paragraphs`, `word_live_format_table`, `word_live_insert_image`, `word_live_insert_cross_reference`, `word_live_list_cross_reference_items`, `word_live_insert_equation`, `word_live_insert_caption`, `word_live_update_fields`, `word_live_insert_toc`, `word_live_manage_style`, `word_live_manage_images`, `word_live_manage_footnotes`, `word_live_manage_hyperlinks`, `word_live_manage_shapes`, `word_live_manage_sections`, `word_live_get_diff`, `word_live_snapshot_status`, `word_live_get_undo_history`, `word_live_set_core_properties`, `word_live_reply_to_comment`, `word_live_resolve_comment`, `word_live_add_watermark`.
+32 of the 55 live tools work on macOS. These 23 are **Windows only**: `word_live_insert_paragraphs`, `word_live_format_table`, `word_live_insert_image`, `word_live_insert_cross_reference`, `word_live_list_cross_reference_items`, `word_live_insert_equation`, `word_live_manage_equations`, `word_live_insert_caption`, `word_live_update_fields`, `word_live_insert_toc`, `word_live_manage_style`, `word_live_manage_images`, `word_live_manage_footnotes`, `word_live_manage_hyperlinks`, `word_live_manage_shapes`, `word_live_manage_sections`, `word_live_get_diff`, `word_live_snapshot_status`, `word_live_get_undo_history`, `word_live_set_core_properties`, `word_live_reply_to_comment`, `word_live_resolve_comment`, `word_live_add_watermark`.
 
 <details open>
 <summary><b>Editing</b></summary>
@@ -180,25 +180,26 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 | `word_live_delete_text` | Delete a character range |
 | `word_live_replace_text` | Find & replace across all `StoryRanges` (headers, footers, footnotes, textboxes) and >255-char text |
 | `word_live_insert_paragraphs` | Insert multiple paragraphs near a target (by text or index) in a single undo record |
-| `word_live_format_text` | Format text (bold, italic, font, highlight, paragraph alignment, page break before) |
+| `word_live_format_text` | Format text (bold, italic, font, highlight, alignment, page break, `whole_word`, and batch `operations`) |
 | `word_live_add_table` | Insert a table |
 | `word_live_format_table` | Format table borders (all or per-side), repeating header rows, row breaks, cell alignment, padding, and shading |
 | `word_live_apply_list` | Apply bullet, numbered, outline, or multilevel list formatting (`level` 0–8) |
-| `word_live_setup_heading_numbering` | Auto-numbered headings (1. / 1.1) with configurable style |
-| `word_live_modify_table` | Modify table structure: cells, rows, columns, merge, autofit, delete, `insert_image_in_cell`, or `add_nested_table` |
+| `word_live_setup_heading_numbering` | Auto-numbered headings (1. / 1.1 / 1.1.1) with configurable style |
+| `word_live_modify_table` | Modify table structure (`set_cell`, `set_row`, `set_range`, batch `operations`, rows/columns, merge, autofit, delete, `insert_image_in_cell`, `add_nested_table`) |
 | `word_live_save` | Save document in place or save-as to a new path (docx, pdf, rtf, txt) |
 | `word_live_toggle_track_changes` | Toggle or explicitly set track changes mode on/off |
 | `word_live_insert_image` | Insert an image with sizing, alignment, wrapping, and optional border |
 | `word_live_insert_caption` | Insert dynamic STYLEREF/SEQ or manual-chapter captions for tables, figures, and custom labels |
 | `word_live_update_fields` | Refresh all document fields, `StoryRanges`, shapes, TOCs, and Tables of Figures |
-| `word_live_insert_toc` | Insert a Table of Contents, List of Figures, or List of Tables |
-| `word_live_manage_style` | List, inspect, create, update, or safely delete Word styles with optional heading numbering |
+| `word_live_insert_toc` | Insert, list, delete, or replace a Table of Contents, List of Figures, or List of Tables |
+| `word_live_manage_style` | List, inspect, create, update, or safely delete Word styles (`outline_level`, `tab_stops`, numbering layout) |
 | `word_live_manage_images` | List, resize (`cm`/`pt`), or delete inline and floating picture shapes |
 | `word_live_manage_footnotes` | List, add, update, or delete footnotes in real time |
 | `word_live_manage_hyperlinks` | List, add, update, or delete external and internal hyperlinks |
 | `word_live_manage_shapes` | List, extract text from, or delete floating shapes and textboxes (`shape_index` / `shape_indices`) |
 | `word_live_insert_cross_reference` | Insert a live cross-reference to headings, bookmarks, figures, tables, equations, footnotes, or endnotes |
-| `word_live_insert_equation` | Insert a mathematical equation using UnicodeMath syntax |
+| `word_live_insert_equation` | Insert or convert inline/display OMML equations with Unicode normalization, IEEE numbering, and batch `operations` |
+| `word_live_manage_equations` | List, update, delete, or convert `doc.OMaths` equations back to plain text |
 | `word_live_set_core_properties` | Set document properties (Title, Subject, Author, Keywords, etc.) |
 
 </details>
@@ -214,9 +215,9 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 | `word_live_get_diff` | Compare current document against snapshot — returns only changed paragraphs |
 | `word_live_snapshot_status` | Check snapshot existence and age |
 | `word_live_get_page_text` | Get text from specific page(s) with char offsets for chaining |
-| `word_live_get_paragraph_format` | Inspect paragraph formatting (font, spacing, alignment, list info, per-run detail) |
+| `word_live_get_paragraph_format` | Inspect paragraph formatting (font, spacing, ruler indents, `tab_stops`, `list_type`, `exclude_tables`/`styles` filters) |
 | `word_live_get_info` | Get document metadata (pages, words, sections) |
-| `word_live_find_text` | Find text with context; supports wildcards |
+| `word_live_find_text` | Find text with context (`search_text` or `find_text` alias); supports wildcards |
 | `word_live_get_undo_history` | List undo stack entries |
 | `word_live_list_cross_reference_items` | List available cross-reference targets (headings, bookmarks, figures, tables) with indices |
 | `word_live_diagnose_layout` | Scan for layout problems (keep_with_next chains, style misuse, break issues) |
@@ -261,6 +262,6 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 | Tool | Description |
 |------|-------------|
 | `word_live_undo` | Undo last N operations (each tool call = one undo entry) |
-| `word_screen_capture` | Screenshot of the Word window |
+| `word_screen_capture` | Screenshot of the Word window (with optional `page` navigation on Windows) |
 
 </details>

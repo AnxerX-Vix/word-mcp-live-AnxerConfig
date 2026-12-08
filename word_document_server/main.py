@@ -6,7 +6,7 @@ Supports multiple transports: stdio, sse, and streamable-http using standalone F
 
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 from dotenv import load_dotenv
 
 # Load environment variables from .env file. This must run before anything
@@ -996,10 +996,25 @@ def _register_all_tools():
             destructiveHint=True,
         ),
     )
-    def word_screen_capture(filename: str = None, output_path: str = None):
-        """[Requires Word open — Windows or macOS] Capture a screenshot of a Word document window.
-        Returns the path to the saved PNG image. Requires Word to be running."""
-        return screen_capture_tools.word_screen_capture(filename, output_path)
+    def word_screen_capture(
+        filename: Optional[str] = None,
+        output_path: Optional[str] = None,
+        page: Optional[int] = None,
+    ):
+        """[Requires Word open — Windows or macOS] Capture a screenshot of an open Word document window.
+
+        On Windows, when `page` is specified (1-based), navigates the active selection to that page
+        and scrolls it into view before capturing the PNG image.
+
+        Args:
+            filename: Document name or path (None = active document).
+            output_path: Destination PNG file path (defaults to a temporary file if omitted).
+            page: Optional 1-based page number to navigate to before capturing (Windows only).
+
+        Returns:
+            JSON string with saved image path, pixel dimensions, document name, and optional page.
+        """
+        return screen_capture_tools.word_screen_capture(filename, output_path, page)
 
     @mcp.tool(
         annotations=ToolAnnotations(
@@ -1048,6 +1063,7 @@ def _register_all_tools():
         track_changes: bool = False,
         operations: Optional[List[Dict[str, Any]]] = None,
         suppress_screen_update: bool = True,
+        whole_word: bool = False,
     ):
         return live_tools.word_live_format_text(
             filename, start, end, start_paragraph, end_paragraph,
@@ -1055,7 +1071,7 @@ def _register_all_tools():
             font_name, font_size, font_color, highlight_color,
             style_name, paragraph_alignment, page_break_before,
             preserve_direct_formatting, track_changes,
-            operations, suppress_screen_update,
+            operations, suppress_screen_update, whole_word,
         )
 
     @mcp.tool(
@@ -1191,6 +1207,8 @@ def _register_all_tools():
         nested_rows: Optional[int] = None,
         nested_cols: Optional[int] = None,
         data: Optional[list] = None,
+        operations: Optional[List[Dict[str, Any]]] = None,
+        suppress_screen_update: bool = True,
     ):
         return live_tools.word_live_modify_table(
             filename=filename, table_index=table_index, operation=operation,
@@ -1200,7 +1218,7 @@ def _register_all_tools():
             accept_revisions=accept_revisions, track_changes=track_changes,
             image_path=image_path, width_cm=width_cm, height_cm=height_cm,
             alignment=alignment, nested_rows=nested_rows, nested_cols=nested_cols,
-            data=data,
+            data=data, operations=operations, suppress_screen_update=suppress_screen_update,
         )
 
     @mcp.tool(
@@ -1351,7 +1369,7 @@ def _register_all_tools():
         description=live_read_tools.word_live_get_paragraph_format.__doc__,
     )
     def word_live_get_paragraph_format(
-        filename: str = None,
+        filename: Optional[str] = None,
         start_paragraph: int = None,
         end_paragraph: int = None,
         include_runs: bool = False,
@@ -1359,10 +1377,13 @@ def _register_all_tools():
         omit_defaults: bool = False,
         text_preview_chars: Optional[int] = None,
         include_table_info: bool = False,
+        exclude_tables: bool = False,
+        styles: Optional[List[str]] = None,
     ):
         return live_read_tools.word_live_get_paragraph_format(
             filename, start_paragraph, end_paragraph, include_runs,
             fields, omit_defaults, text_preview_chars, include_table_info,
+            exclude_tables, styles,
         )
 
     @mcp.tool(
@@ -1424,20 +1445,38 @@ def _register_all_tools():
         ),
     )
     def word_live_find_text(
-        filename: str = None,
-        search_text: str = "",
+        filename: Optional[str] = None,
+        search_text: Optional[str] = None,
         match_case: bool = False,
         whole_word: bool = False,
         use_wildcards: bool = False,
         context_chars: int = 60,
         max_results: int = 50,
+        find_text: Optional[str] = None,
     ):
-        """[Requires Word open — Windows or macOS] Find text in a Word document open in Word. Returns positions and context.
-        With use_wildcards=True, supports ^m (page break), ^t (tab), ^p (paragraph mark) and Word wildcards.
-        context_chars controls how many characters of surrounding context to return (default 60). Requires Word running."""
+        """[Requires Word open — Windows or macOS] Find occurrences of text in an open Word document.
+
+        Advances strictly forward across the document and returns character start/end offsets
+        together with surrounding context. With `use_wildcards=True`, supports Word special
+        tokens (`^m` page break, `^t` tab, `^p` paragraph mark, `^s` non-breaking space)
+        and Word wildcard syntax.
+
+        Args:
+            filename: Document name or path (None = active document).
+            search_text: Text pattern to search for.
+            match_case: Perform a case-sensitive search (default False).
+            whole_word: Match whole words only (ignored when `use_wildcards=True`).
+            use_wildcards: Enable Word wildcards and special tokens (default False).
+            context_chars: Number of surrounding context characters per match (default 60).
+            max_results: Maximum number of matches to return (default 50).
+            find_text: Optional alias for `search_text`.
+
+        Returns:
+            JSON string containing match count, positions, and context snippets.
+        """
         return live_read_tools.word_live_find_text(
             filename, search_text, match_case, whole_word,
-            use_wildcards, context_chars, max_results,
+            use_wildcards, context_chars, max_results, find_text,
         )
 
     @mcp.tool(
@@ -1856,11 +1895,14 @@ def _register_all_tools():
         use_hyperlinks: bool = True,
         include_page_numbers: bool = True,
         right_align_page_numbers: bool = True,
+        action: str = "insert",
+        toc_index: Optional[int] = None,
     ):
-        """[Windows only] Insert a Table of Contents, Table of Figures, or Table of Tables into an open Word document.
+        """[Windows only] Insert, list, delete, or replace a Table of Contents, Table of Figures, or Table of Tables in an open Word document.
 
-        Uses doc.TablesOfContents.Add for toc_type="toc" and doc.TablesOfFigures.Add for
-        toc_type="figures" or "tables".
+        Operates directly on `doc.TablesOfContents` (`toc_type="toc"`) and `doc.TablesOfFigures`
+        (`toc_type="figures"` or `"tables"`). Using `action="delete"` or `action="replace"` removes
+        or replaces the target TOC/TOF object cleanly via COM without editing locked field ranges.
 
         Args:
             filename: Document name or path (None = active document).
@@ -1868,19 +1910,22 @@ def _register_all_tools():
             caption_label: Caption label for figures/tables (defaults to "Gambar" for figures, "Tabel" for tables).
             upper_heading_level: Highest heading level to include in TOC (default 1).
             lower_heading_level: Lowest heading level to include in TOC (default 3).
-            position: Insertion position: "cursor" (default), "start", or "end".
+            position: Insertion position for insert: "cursor" (default), "start", or "end".
             paragraph_index: Optional 1-based paragraph index to insert before (overrides position).
             use_hyperlinks: Make entries clickable hyperlinks (default True).
             include_page_numbers: Include page numbers (default True).
             right_align_page_numbers: Right-align page numbers (default True).
+            action: Operation to perform: "insert" (default), "list", "delete", or "replace".
+            toc_index: 1-based index in `TablesOfContents` or `TablesOfFigures` for "delete"/"replace" (default 1).
 
         Returns:
-            JSON string with insertion status and current TOC/TOF counts.
+            JSON string with action result and current TOC/TOF counts.
         """
         return live_tools.word_live_insert_toc(
             filename, toc_type, caption_label, upper_heading_level,
             lower_heading_level, position, paragraph_index,
             use_hyperlinks, include_page_numbers, right_align_page_numbers,
+            action, toc_index,
         )
 
     @mcp.tool(
@@ -1913,12 +1958,17 @@ def _register_all_tools():
         keep_together: Optional[bool] = None,
         enable_numbering: Optional[bool] = None,
         number_prefix: Optional[str] = None,
+        outline_level: Optional[Union[int, str]] = None,
+        trailing_character: Optional[str] = None,
+        number_position_cm: Optional[float] = None,
+        text_position_cm: Optional[float] = None,
+        tab_stops: Optional[List[Dict[str, Any]]] = None,
     ):
         """[Windows only] Create, read, update, list, or delete Word styles in an open document.
 
         Supports both built-in Word styles (e.g., "Heading 1", "Heading 2", "Normal", "Caption")
-        and custom paragraph or character styles, including font, paragraph formatting, and
-        optional automatic heading numbering linked via LinkToListTemplate.
+        and custom paragraph or character styles, including font, paragraph formatting, outline
+        level, tab stops, and optional automatic heading numbering linked via LinkToListTemplate.
 
         Built-in Word styles cannot be deleted; action="delete" checks style.BuiltIn and safely
         catches COM errors to return an informative message. All mutating actions ("create",
@@ -1950,6 +2000,11 @@ def _register_all_tools():
                 to the style via LinkToListTemplate so STYLEREF 1 \\s extracts the chapter number;
                 if False, unlinks list numbering.
             number_prefix: Optional numbering prefix (e.g., "BAB " on "Heading 1").
+            outline_level: Paragraph outline level: 1-9 (Heading levels) or "body_text" (10).
+            trailing_character: List level trailing character: "tab", "space", or "none".
+            number_position_cm: List number position in centimeters.
+            text_position_cm: List text indent position in centimeters.
+            tab_stops: Optional list of tab stop dicts (`{"position_cm"|"position_pt": float, "alignment": str, "leader": str}`).
 
         Returns:
             JSON string with style list, style details, or operation result.
@@ -1960,6 +2015,8 @@ def _register_all_tools():
             underline, color_rgb, alignment, line_spacing, line_spacing_rule,
             space_before, space_after, first_line_indent, left_indent,
             keep_with_next, keep_together, enable_numbering, number_prefix,
+            outline_level, trailing_character, number_position_cm,
+            text_position_cm, tab_stops,
         )
 
     @mcp.tool(
@@ -2118,20 +2175,83 @@ def _register_all_tools():
         ),
     )
     def word_live_insert_equation(
-        filename: str = None,
+        filename: Optional[str] = None,
         equation: str = "",
-        paragraph_index: int = None,
+        paragraph_index: Optional[int] = None,
         position: str = "end",
-        display_mode: bool = False,
+        display_mode: Optional[bool] = None,
+        find_text: Optional[str] = None,
+        display_type: str = "display",
+        equation_number: Optional[str] = None,
+        normalize_unicode: bool = True,
+        operations: Optional[List[Dict[str, Any]]] = None,
+        suppress_screen_update: bool = True,
     ):
-        """[Windows only] Insert a mathematical equation into a Word document using UnicodeMath syntax.
-        Examples: "x^2 + y^2 = z^2", "(a+b)/(c+d)" (fraction), "\\sqrt(x^2+y^2)" (root),
-        "\\alpha + \\beta" (Greek), "\\int_0^\\infty e^(-x^2) dx" (integral),
-        "\\sum_(i=1)^n i^2" (summation), "\\matrix(a&b@c&d)" (matrix).
-        display_mode=True centers the equation on its own line.
-        Requires Word running."""
+        """[Windows only] Insert or convert mathematical equations into native Word OMML equations.
+
+        Supports standalone display/inline equations, in-place conversion of existing math text
+        within a paragraph (`find_text` + optional `paragraph_index`), IEEE-style right-aligned
+        `equation_number` formatting (`"(1)"` with center + right tab stops), automatic Unicode
+        math normalization (`normalize_unicode=True`), and batch `operations` in a single undoable
+        Word record.
+
+        Args:
+            filename: Document name or path (None = active document).
+            equation: Equation text in UnicodeMath or LaTeX-like syntax (e.g., "(a+b)/(c+d)", "\\int_0^\\infty e^(-x^2) dx").
+            paragraph_index: 1-based paragraph index to insert after, or scope `find_text` matching.
+            position: "start" or "end" of document when `paragraph_index` and `find_text` are omitted.
+            display_mode: Optional legacy flag (True = display/0, False = inline/1); overrides `display_type` when set.
+            find_text: Existing text substring to convert in-place into an OMath equation.
+            display_type: "display" (WdOMathType=0, default) or "inline" (WdOMathType=1).
+            equation_number: Optional IEEE equation label (e.g., "(1)") aligned to the right margin.
+            normalize_unicode: Convert Unicode superscripts, subscripts, fractions, and math symbols before BuildUp (default True).
+            operations: Optional list of equation operation dicts for batch execution in one undo record.
+            suppress_screen_update: Temporarily disable `app.ScreenUpdating` during batch execution (default True).
+
+        Returns:
+            JSON string with inserted/converted equation summary and total `omath_count`.
+        """
         return live_tools.word_live_insert_equation(
-            filename, equation, paragraph_index, position, display_mode
+            filename, equation, paragraph_index, position, display_mode,
+            find_text, display_type, equation_number, normalize_unicode,
+            operations, suppress_screen_update,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Word Live Manage Equations",
+            destructiveHint=True,
+        ),
+    )
+    def word_live_manage_equations(
+        filename: Optional[str] = None,
+        action: str = "list",
+        equation_index: Optional[int] = None,
+        equation_text: Optional[str] = None,
+        display_type: Optional[str] = None,
+        normalize_unicode: bool = True,
+        plain_text: Optional[str] = None,
+    ):
+        """[Windows only] List, update, delete, or convert OMML equations in an open Word document.
+
+        Operates on `doc.OMaths` using 1-based indices. Mutating actions (`update`, `delete`,
+        `convert_to_text`) are wrapped in a single undoable Word record.
+
+        Args:
+            filename: Document name or path (None = active document).
+            action: Operation to perform: "list", "update", "delete", or "convert_to_text".
+            equation_index: 1-based OMath index (required for "update", "delete", and "convert_to_text").
+            equation_text: Replacement equation text for `action="update"`.
+            display_type: Display mode for `action="update"`: "display" (0) or "inline" (1).
+            normalize_unicode: Normalize Unicode math notation before BuildUp on `action="update"` (default True).
+            plain_text: Replacement plain text for `action="convert_to_text"` (defaults to existing equation linear text).
+
+        Returns:
+            JSON string with equation list or mutation result.
+        """
+        return live_tools.word_live_manage_equations(
+            filename, action, equation_index, equation_text,
+            display_type, normalize_unicode, plain_text,
         )
 
     @mcp.tool(

@@ -6,7 +6,7 @@
 
 **The only MCP server that edits Word documents while they're open**
 
-`Live editing` &middot; `Tracked changes` &middot; `Per-action undo` &middot; `129 tools` &middot; `Cross-platform`
+`Live editing` &middot; `Tracked changes` &middot; `Per-action undo` &middot; `130 tools` &middot; `Cross-platform`
 
 [![PyPI](https://img.shields.io/pypi/v/word-mcp-live?color=blue)](https://pypi.org/project/word-mcp-live/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
@@ -86,7 +86,7 @@ This fork extends the Windows COM live editing suite for academic writing (Indon
 - **Live Image Management (`word_live_manage_images`):** List inline and floating pictures with dimensions (`cm` and `pt`), surrounding paragraph text, and caption status (`has_caption`), or resize (`width_cm`/`height_cm`, `lock_aspect_ratio`) and delete by index.
 - **Live Footnotes & Hyperlinks (`word_live_manage_footnotes`, `word_live_manage_hyperlinks`):** List, add, update, and delete footnotes (with explicit `fn.Range.Text` chunked writing and `reference_paragraph` context) and external/internal hyperlinks (`address` and `sub_address`).
 - **Multi-Column Section Layout (`word_live_set_page_layout`):** Configure per-section column count (`columns`), column gap (`column_spacing_inches`, defaulting to `0.25` in for 2-column IEEE formatting), and column divider lines (`line_between_columns`).
-- **Live-Only Profile (`MCP_LIVE_ONLY`):** Set `MCP_LIVE_ONLY=true` (accepts `1`, `true`, `yes`) to register only the 52 live Word tools (`word_live_*` and `word_screen_capture`), cutting MCP schema token overhead and preventing accidental calls to disk-only `python-docx` tools while documents are open in Word or SharePoint.
+- **Live-Only Profile (`MCP_LIVE_ONLY`):** Set `MCP_LIVE_ONLY=true` (accepts `1`, `true`, `yes`) to register only the 55 live Word tools (`word_live_*` and `word_screen_capture`), cutting MCP schema token overhead and preventing accidental calls to disk-only `python-docx` tools while documents are open in Word or SharePoint.
 - **Token-Efficient Inspection & Table Cell Metadata (`word_live_get_paragraph_format`, `word_live_get_page_text`):** Filter output with `fields`, `omit_defaults=true`, and `text_preview_chars`; automatically detect table cells (`in_table`, `table_index`, `row`, `col`, `is_row_end_mark`) on `\u0007` or `include_table_info=true`; and track cross-page paragraph splits via `continues_from_prev_page` and `continues_to_next_page`.
 - **Unified 1-Based Indexing & Multi-Level List Stability (`word_live_insert_paragraphs`, `word_live_apply_list`):** `word_live_insert_paragraphs` now uses 1-based `target_paragraph_index` by default (`index_base=1`, with `index_base=0` for legacy compatibility) and preserves forward order for `position="before"`; `word_live_apply_list` configures outline `ListLevels` safely for `level >= 1`; COM exceptions return structured JSON (`error`, `hresult`, `context`, `suggestion`).
 - **High-Throughput Batch Execution & Bulk Comment Cleanup (`word_live_format_text`, `word_live_set_paragraph_spacing`, `word_live_delete_comment`):** Execute lists of formatting or spacing `operations` in a single `undo_record` with `app.ScreenUpdating = False` guard (supporting `start`/`end`, `start_paragraph`/`end_paragraph`, and `find_text` targets), and delete multiple (`comment_indices`) or all (`delete_all=True`) comments in one atomic step.
@@ -97,6 +97,12 @@ This fork extends the Windows COM live editing suite for academic writing (Indon
   - `word_live_insert_text` and `word_live_replace_text` convert `^l` tokens into Word soft line breaks (`\x0b`) prior to control-character checks while keeping `\x07` blocked.
   - `word_live_setup_heading_numbering` adds optional Level 3 (`h3_*`) support, `trailing_character` (`"tab"`, `"space"`, `"none"`) so centered chapter headings stay centered, and `PageBreakBefore` preservation.
   - `word_live_add_table` accepts `style=None` in both Python and MCP schemas, and `word_live_insert_image` defaults to `own_paragraph=True` so images placed at non-empty paragraphs get their own paragraph above the text.
+- **v2.2 Complete Equation Suite & Field Hardening:**
+  - **OMML Equation Suite (`word_live_manage_equations` & upgraded `word_live_insert_equation`):** List, update, delete, or convert `doc.OMaths` back to plain text (`word_live_manage_equations`); normalize Unicode math symbols (`−`, `⁻¹`, `ⁿ`, `₀..₉`, `½`, `∑`, `√`, `∞`, `≤`, `≥`, `≠`, `×`, `·`) prior to `OMath.BuildUp()`; convert inline math substrings in place (`find_text`); format IEEE numbered equations (`equation_number="(1)"` with center + right tab stops); and batch-convert equations via `operations` in a single `undo_record`.
+  - **Table Batch & `set_range` Safety (`word_live_modify_table`):** Added batch `operations` + `suppress_screen_update` in one `undo_record`, and guarded `set_range` against `None` rows/cells (`'NoneType' object is not iterable`).
+  - **Direct TOC/TOF Lifecycle (`word_live_insert_toc`):** Added `action="insert"|"list"|"delete"|"replace"` and `toc_index` directly on `doc.TablesOfContents` / `doc.TablesOfFigures` so deleting or replacing TOCs/TOFs avoids locked-range errors.
+  - **Style Outline, Formatting & Paragraph Insertion (`word_live_manage_style`, `word_live_format_text`, `word_live_insert_paragraphs`):** Added `outline_level`, `trailing_character`, `number_position_cm`, `text_position_cm`, and `tab_stops` to `word_live_manage_style`; added `whole_word`, `PageBreakBefore` preservation, and unnumbered list cleanup to `word_live_format_text`; and fixed `word_live_insert_paragraphs(position="after")` so mid-document insertions always append a clean `\r` break.
+  - **Parameter Consistency, Filters & Page Capture (`word_live_find_text`, `word_live_get_paragraph_format`, `word_screen_capture`):** Added `find_text` alias (`search_text=None` accepted) on `word_live_find_text`, `exclude_tables` and `styles` filters on `word_live_get_paragraph_format`, and `page` navigation on `word_screen_capture`.
 
 ### Local Fork `mcp_config.json` Example
 
@@ -345,7 +351,7 @@ Live tools now work on macOS via JavaScript for Automation (JXA). Same tool name
 |----------|---------|-------------|
 | `MCP_AUTHOR` | `"Author"` | Author name for tracked changes and comments |
 | `MCP_AUTHOR_INITIALS` | `""` | Author initials for comments |
-| `MCP_LIVE_ONLY` | `""` | Set `"true"`, `"1"`, or `"yes"` to register only the 54 live Word tools |
+| `MCP_LIVE_ONLY` | `""` | Set `"true"`, `"1"`, or `"yes"` to register only the 55 live Word tools |
 | `MCP_TRANSPORT` | `stdio` | Transport type: `stdio`, `sse`, or `streamable-http` |
 | `MCP_HOST` | `0.0.0.0` | Host to bind (for SSE/HTTP transports) |
 | `MCP_PORT` | `8000` | Port to bind (for SSE/HTTP transports) |
@@ -433,13 +439,13 @@ The comment appears in Word's Review panel, anchored to the specified text.
 
 ## Tool Reference
 
-**129 tools** across two modes — see the [complete tool reference](TOOLS.md) for details.
+**130 tools** across two modes — see the [complete tool reference](TOOLS.md) for details.
 
 | Category | Count |
 |----------|-------|
 | Cross-platform (python-docx) | 75 |
-| Windows Live (COM automation) | 54 (53 `word_live_*` + `word_screen_capture`) |
-| macOS Live (JXA automation) | 32 (of the 54 live tools) |
+| Windows Live (COM automation) | 55 (54 `word_live_*` + `word_screen_capture`) |
+| macOS Live (JXA automation) | 32 (of the 55 live tools) |
 
 ## Requirements
 

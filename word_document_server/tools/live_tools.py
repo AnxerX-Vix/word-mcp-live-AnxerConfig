@@ -8,7 +8,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from word_document_server.defaults import DEFAULT_AUTHOR
 from word_document_server.core.word_com import describe_error, format_error_json, set_author, restore_author
@@ -171,6 +171,7 @@ async def word_live_format_text(
     track_changes: bool = False,
     operations: Optional[List[Dict[str, Any]]] = None,
     suppress_screen_update: bool = True,
+    whole_word: bool = False,
 ) -> str:
     """[Requires Word open — Windows or macOS] Format text in an open Word document: font, color, highlight, style, alignment, page breaks.
     Use this tool for any visual/formatting change that does NOT alter the text content itself.
@@ -181,7 +182,7 @@ async def word_live_format_text(
     Addressing modes (provide one in single mode, or per item in `operations`):
     - start/end: Character positions (from word_live_find_text or word_live_get_page_text).
     - start_paragraph/end_paragraph: 1-indexed paragraph range (from word_live_get_text etc.).
-    - find_text (in `operations`): Search text (`match_case` optional, `find_all` default True).
+    - find_text (in `operations`): Search text (`match_case` optional, `whole_word` optional, `find_all` default True).
 
     Args:
         filename: Document name or path (None = active document).
@@ -200,12 +201,13 @@ async def word_live_format_text(
         style_name: Apply a named Word style (e.g., "Heading 1", "Normal").
         paragraph_alignment: Paragraph alignment — "left", "center", "right", or "justify".
         page_break_before: Set or clear PageBreakBefore on paragraphs in range (True/False).
-        preserve_direct_formatting: Preserve font/paragraph formatting when changing style_name.
+        preserve_direct_formatting: Preserve font/paragraph formatting and PageBreakBefore when changing style_name.
         track_changes: Track formatting changes as revisions.
         operations: Optional list of formatting operation dicts for batch execution (Windows).
             Each dict accepts target (`start`/`end`, `start_paragraph`/`end_paragraph`, or
-            `find_text` + optional `match_case`) and any format properties above.
+            `find_text` + optional `match_case`/`whole_word`) and any format properties above.
         suppress_screen_update: Temporarily disable `app.ScreenUpdating` during batch execution (default True).
+        whole_word: Match whole words only when using `find_text` in `operations` (default False).
 
     Returns:
         JSON with result info.
@@ -245,6 +247,7 @@ async def word_live_format_text(
                         "space_after": pf.SpaceAfter,
                         "line_spacing": pf.LineSpacing,
                         "line_spacing_rule": pf.LineSpacingRule,
+                        "page_break_before": bool(pf.PageBreakBefore) if getattr(pf, "PageBreakBefore", None) not in (None, 9999999) else None,
                     })
 
             if op.get("bold") is not None:
@@ -267,11 +270,20 @@ async def word_live_format_text(
                 rng.HighlightColorIndex = op["highlight_color"]
             if op_style is not None:
                 if op_preserve:
+                    target_style = doc.Styles(op_style)
+                    target_has_list = getattr(target_style, "ListTemplate", None) is not None
                     for sf in saved_formats:
                         p = sf["para"]
-                        p.Style = doc.Styles(op_style)
+                        p.Style = target_style
                         pr = p.Range
                         pf = p.Format
+                        if not target_has_list:
+                            lt_type = getattr(getattr(pr, "ListFormat", None), "ListType", 0)
+                            if isinstance(lt_type, int) and lt_type > 0:
+                                try:
+                                    pr.ListFormat.RemoveNumbers()
+                                except Exception:
+                                    pass
                         if sf["font_name"] is not None:
                             pr.Font.Name = sf["font_name"]
                         if sf["font_size"] is not None:
@@ -287,6 +299,8 @@ async def word_live_format_text(
                         pf.SpaceAfter = sf["space_after"]
                         pf.LineSpacingRule = sf["line_spacing_rule"]
                         pf.LineSpacing = sf["line_spacing"]
+                        if sf["page_break_before"] is not None:
+                            pf.PageBreakBefore = sf["page_break_before"]
                 else:
                     rng.Style = op_style
             op_align = op.get("paragraph_alignment")
@@ -341,7 +355,8 @@ async def word_live_format_text(
                             sr.Find.ClearFormatting()
                             find_all = op.get("find_all", True)
                             match_case = bool(op.get("match_case", False))
-                            while sr.Find.Execute(FindText=op_find, MatchCase=match_case, Forward=True, Wrap=0):
+                            whole_word_op = bool(op.get("whole_word", whole_word))
+                            while sr.Find.Execute(FindText=op_find, MatchCase=match_case, MatchWholeWord=whole_word_op, Forward=True, Wrap=0):
                                 if sr.Start == sr.End:
                                     break
                                 err = _apply_format_to_range(sr.Duplicate, op)
@@ -1418,18 +1433,32 @@ async def word_live_insert_paragraphs(
                 inserted = 0
 
                 if position == "after":
-                    rng = target_para.Range.Duplicate
-                    rng.Collapse(0)  # wdCollapseEnd
-                    for para_text in paragraphs:
-                        rng.InsertParagraphAfter()
+                    doc_end = getattr(getattr(doc, "Content", None), "End", None)
+                    t_end = getattr(target_para.Range, "End", None)
+                    if isinstance(doc_end, int) and isinstance(t_end, int) and t_end >= doc_end:
+                        rng = target_para.Range.Duplicate
                         rng.Collapse(0)  # wdCollapseEnd
-                        rng.InsertAfter(para_text)
-                        try:
-                            rng.Style = resolved_style
-                        except Exception:
-                            pass
-                        rng.Collapse(0)  # wdCollapseEnd
-                        inserted += 1
+                        for para_text in paragraphs:
+                            rng.InsertParagraphAfter()
+                            rng.Collapse(0)
+                            rng.InsertBefore(para_text)
+                            try:
+                                rng.Style = resolved_style
+                            except Exception:
+                                pass
+                            rng.Collapse(0)
+                            inserted += 1
+                    else:
+                        ins_pos = t_end
+                        for para_text in paragraphs:
+                            rng = doc.Range(ins_pos, ins_pos)
+                            rng.InsertAfter(f"{para_text}\r")
+                            try:
+                                rng.Style = resolved_style
+                            except Exception:
+                                pass
+                            ins_pos = rng.End
+                            inserted += 1
                 else:  # "before" — insert in forward order using advancing insertion offset
                     ins_pos = target_para.Range.Start
                     for para_text in paragraphs:
@@ -2017,12 +2046,15 @@ async def word_live_modify_table(
     nested_rows: Optional[int] = None,
     nested_cols: Optional[int] = None,
     data: Optional[list] = None,
+    operations: Optional[List[Dict[str, Any]]] = None,
+    suppress_screen_update: bool = True,
 ) -> str:
     """[Requires Word open — Windows or macOS] Modify a table in an open Word document.
 
     Operations: get_info, set_cell, set_row, set_range, add_column, delete_column,
     add_row, delete_row, merge_cells, autofit, delete_table, insert_image_in_cell,
     add_nested_table.
+    Also supports batch execution via `operations` in a single undo record.
     All row/col indices are 1-based (Word COM standard).
 
     Args:
@@ -2053,7 +2085,11 @@ async def word_live_modify_table(
         alignment: Optional cell paragraph alignment ('left', 'center', 'right', 'justify') for 'insert_image_in_cell'.
         nested_rows: Row count for operation='add_nested_table'.
         nested_cols: Column count for operation='add_nested_table'.
-        data: Optional 2D cell data list for operation='add_nested_table'.
+        data: Optional 2D cell data list for operation='add_nested_table' or 'set_range'.
+        operations: Optional list of operation dicts for batch execution (Windows) in one undo record.
+            Each dict accepts `operation`, optional `table_index` (defaults to top-level `table_index`),
+            and operation-specific arguments (`row`, `col`, `text`, `cells`, `before_row`, etc.).
+        suppress_screen_update: Temporarily disable `app.ScreenUpdating` during batch execution (default True).
 
     Returns:
         JSON with operation result.
@@ -2084,6 +2120,150 @@ async def word_live_modify_table(
         if table_count == 0:
             return json.dumps({"error": "Document has no tables"})
 
+        def _execute_table_op(tbl, op_name: str, p: Dict[str, Any]) -> tuple[Optional[dict], Optional[str]]:
+            op_r = p.get("row")
+            op_c = p.get("col")
+            op_txt = p.get("text")
+            op_cells = p.get("cells")
+            op_data = p.get("data")
+            op_acc = bool(p.get("accept_revisions", accept_revisions))
+
+            if op_name == "set_cell":
+                if op_r is None or op_c is None or op_txt is None:
+                    return None, "set_cell requires row, col, and text"
+                return table_com.set_cell(tbl, op_r, op_c, op_txt, accept_revisions=op_acc), None
+            if op_name == "set_row":
+                if op_r is None or not op_cells:
+                    return None, "set_row requires row and cells (list of values)"
+                return table_com.set_row(tbl, op_r, op_cells, accept_revisions=op_acc), None
+            if op_name == "set_range":
+                grid = op_cells if op_cells is not None else op_data
+                if not grid:
+                    return None, "set_range requires cells (2D list of values)"
+                return table_com.set_range(
+                    tbl, grid,
+                    start_row=p.get("start_row") or 1,
+                    start_col=p.get("start_col") or 1,
+                    accept_revisions=op_acc,
+                ), None
+            if op_name == "add_column":
+                return table_com.add_column(tbl, p.get("before_col"), p.get("header"), op_cells), None
+            if op_name == "delete_column":
+                if op_c is None:
+                    return None, "delete_column requires col"
+                return table_com.delete_column(tbl, op_c), None
+            if op_name == "add_row":
+                return table_com.add_row(tbl, p.get("before_row"), op_cells), None
+            if op_name == "delete_row":
+                if op_r is None:
+                    return None, "delete_row requires row"
+                return table_com.delete_row(tbl, op_r), None
+            if op_name == "merge_cells":
+                sr, sc, er, ec = p.get("start_row"), p.get("start_col"), p.get("end_row"), p.get("end_col")
+                if not all(v is not None for v in [sr, sc, er, ec]):
+                    return None, "merge_cells requires start_row, start_col, end_row, end_col"
+                return table_com.merge_cells(tbl, sr, sc, er, ec), None
+            if op_name == "autofit":
+                return table_com.autofit(tbl, p.get("autofit_mode", "content")), None
+            if op_name == "delete_table":
+                return table_com.delete_table(tbl, scrub_orphans=bool(p.get("scrub_orphans", True))), None
+            if op_name == "insert_image_in_cell":
+                op_img = p.get("image_path")
+                if op_r is None or op_c is None or not op_img:
+                    return None, "insert_image_in_cell requires row, col, and image_path"
+                if not (1 <= op_r <= tbl.Rows.Count and 1 <= op_c <= tbl.Columns.Count):
+                    return None, f"Cell ({op_r}, {op_c}) out of bounds"
+                abs_img = os.path.abspath(op_img)
+                if not os.path.isfile(abs_img):
+                    return None, f"Image file not found: {abs_img}"
+                cell = tbl.Cell(op_r, op_c)
+                cell_rng = cell.Range
+                cell_rng.Collapse(1)
+                ishp = cell_rng.InlineShapes.AddPicture(FileName=abs_img, LinkToFile=False, SaveWithDocument=True)
+                op_w = p.get("width_cm")
+                op_h = p.get("height_cm")
+                if op_w is not None or op_h is not None:
+                    ishp.LockAspectRatio = -1 if (op_w is None or op_h is None) else 0
+                    if op_w is not None:
+                        ishp.Width = float(op_w) * _PT_PER_CM
+                    if op_h is not None:
+                        ishp.Height = float(op_h) * _PT_PER_CM
+                op_align = p.get("alignment")
+                if op_align is not None:
+                    cell.Range.ParagraphFormat.Alignment = {"left": 0, "center": 1, "right": 2, "justify": 3}.get(op_align.lower(), 0)
+                return {"row": op_r, "col": op_c, "image_path": abs_img}, None
+            if op_name == "add_nested_table":
+                nr, nc = p.get("nested_rows"), p.get("nested_cols")
+                if op_r is None or op_c is None or not nr or not nc:
+                    return None, "add_nested_table requires row, col, nested_rows, and nested_cols"
+                if not (1 <= op_r <= tbl.Rows.Count and 1 <= op_c <= tbl.Columns.Count):
+                    return None, f"Cell ({op_r}, {op_c}) out of bounds"
+                if int(nr) < 1 or int(nc) < 1:
+                    return None, "nested_rows and nested_cols must be >= 1"
+                cell_rng = tbl.Cell(op_r, op_c).Range
+                cell_rng.Collapse(1)
+                nested = doc.Tables.Add(cell_rng, int(nr), int(nc))
+                if op_data:
+                    for ri, rdata in enumerate(op_data):
+                        if ri >= int(nr):
+                            break
+                        for ci, val in enumerate(rdata):
+                            if ci >= int(nc):
+                                break
+                            if val is not None:
+                                nested.Cell(ri + 1, ci + 1).Range.Text = str(val)
+                return {"row": op_r, "col": op_c, "nested_rows": int(nr), "nested_cols": int(nc)}, None
+            return None, (
+                f"Unknown operation '{op_name}'. Use: get_info, set_cell, set_row, set_range, "
+                "add_column, delete_column, add_row, delete_row, merge_cells, autofit, delete_table, "
+                "insert_image_in_cell, add_nested_table"
+            )
+
+        if operations is not None:
+            if not isinstance(operations, list) or not operations:
+                return json.dumps({"error": "operations must be a non-empty list of dicts"})
+            batch_results = []
+            with undo_record(app, "MCP: Batch Modify Table", doc):
+                prev_tracking = doc.TrackRevisions
+                prev_author = None
+                if track_changes:
+                    doc.TrackRevisions = True
+                    prev_author = set_author(app, DEFAULT_AUTHOR)
+                if suppress_screen_update:
+                    app.ScreenUpdating = False
+                try:
+                    for idx, item in enumerate(operations):
+                        t_idx = int(item.get("table_index", table_index))
+                        cur_count = doc.Tables.Count
+                        if not (1 <= t_idx <= cur_count):
+                            return json.dumps({"error": f"operations[{idx}] table_index {t_idx} out of range (1-{cur_count})"})
+                        op_name = str(item.get("operation", "")).lower()
+                        if op_name == "get_info":
+                            res = table_com.get_info(doc.Tables(t_idx))
+                            res["table_index"] = t_idx
+                            res["operation"] = op_name
+                            batch_results.append(res)
+                            continue
+                        res, err = _execute_table_op(doc.Tables(t_idx), op_name, item)
+                        if err:
+                            return json.dumps({"error": f"operations[{idx}]: {err}"})
+                        res["table_index"] = t_idx
+                        res["operation"] = op_name
+                        batch_results.append(res)
+                finally:
+                    if suppress_screen_update:
+                        app.ScreenUpdating = True
+                    if track_changes:
+                        doc.TrackRevisions = prev_tracking
+                        restore_author(app, prev_author)
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "operations_executed": len(operations),
+                "results": batch_results,
+                "tracked": track_changes,
+            }, ensure_ascii=False)
+
         if not (1 <= table_index <= table_count):
             return json.dumps({
                 "error": (
@@ -2104,6 +2284,17 @@ async def word_live_modify_table(
             result["table_index"] = table_index
             return json.dumps(result, ensure_ascii=False)
 
+        single_params = {
+            "row": row, "col": col, "text": text, "before_row": before_row,
+            "before_col": before_col, "header": header, "cells": cells,
+            "start_row": start_row, "start_col": start_col, "end_row": end_row,
+            "end_col": end_col, "autofit_mode": autofit_mode,
+            "accept_revisions": accept_revisions, "scrub_orphans": scrub_orphans,
+            "image_path": image_path, "width_cm": width_cm, "height_cm": height_cm,
+            "alignment": alignment, "nested_rows": nested_rows,
+            "nested_cols": nested_cols, "data": data,
+        }
+
         # All other operations are destructive
         with undo_record(app, "MCP: Modify Table", doc):
             prev_tracking = doc.TrackRevisions
@@ -2113,105 +2304,9 @@ async def word_live_modify_table(
                 prev_author = set_author(app, DEFAULT_AUTHOR)
 
             try:
-                if op == "set_cell":
-                    if row is None or col is None or text is None:
-                        return json.dumps({"error": "set_cell requires row, col, and text"})
-                    result = table_com.set_cell(table, row, col, text, accept_revisions=accept_revisions)
-
-                elif op == "set_row":
-                    if row is None or not cells:
-                        return json.dumps({"error": "set_row requires row and cells (list of values)"})
-                    result = table_com.set_row(table, row, cells, accept_revisions=accept_revisions)
-
-                elif op == "set_range":
-                    if not cells:
-                        return json.dumps({"error": "set_range requires cells (2D list of values)"})
-                    result = table_com.set_range(
-                        table, cells,
-                        start_row=start_row or 1,
-                        start_col=start_col or 1,
-                        accept_revisions=accept_revisions,
-                    )
-
-                elif op == "add_column":
-                    result = table_com.add_column(table, before_col, header, cells)
-
-                elif op == "delete_column":
-                    if col is None:
-                        return json.dumps({"error": "delete_column requires col"})
-                    result = table_com.delete_column(table, col)
-
-                elif op == "add_row":
-                    result = table_com.add_row(table, before_row, cells)
-
-                elif op == "delete_row":
-                    if row is None:
-                        return json.dumps({"error": "delete_row requires row"})
-                    result = table_com.delete_row(table, row)
-
-                elif op == "merge_cells":
-                    if not all(v is not None for v in [start_row, start_col, end_row, end_col]):
-                        return json.dumps({"error": "merge_cells requires start_row, start_col, end_row, end_col"})
-                    result = table_com.merge_cells(table, start_row, start_col, end_row, end_col)
-
-                elif op == "autofit":
-                    result = table_com.autofit(table, autofit_mode)
-
-                elif op == "delete_table":
-                    result = table_com.delete_table(table, scrub_orphans=scrub_orphans)
-
-                elif op == "insert_image_in_cell":
-                    if row is None or col is None or not image_path:
-                        return json.dumps({"error": "insert_image_in_cell requires row, col, and image_path"})
-                    if not (1 <= row <= table.Rows.Count and 1 <= col <= table.Columns.Count):
-                        return json.dumps({"error": f"Cell ({row}, {col}) out of bounds"})
-                    abs_img = os.path.abspath(image_path)
-                    if not os.path.isfile(abs_img):
-                        return json.dumps({"error": f"Image file not found: {abs_img}"})
-                    cell = table.Cell(row, col)
-                    cell_rng = cell.Range
-                    cell_rng.Collapse(1)
-                    ishp = cell_rng.InlineShapes.AddPicture(FileName=abs_img, LinkToFile=False, SaveWithDocument=True)
-                    if width_cm is not None or height_cm is not None:
-                        if width_cm is None or height_cm is None:
-                            ishp.LockAspectRatio = -1
-                        else:
-                            ishp.LockAspectRatio = 0
-                        if width_cm is not None:
-                            ishp.Width = float(width_cm) * _PT_PER_CM
-                        if height_cm is not None:
-                            ishp.Height = float(height_cm) * _PT_PER_CM
-                    if alignment is not None:
-                        cell.Range.ParagraphFormat.Alignment = {"left": 0, "center": 1, "right": 2, "justify": 3}.get(alignment.lower(), 0)
-                    result = {"row": row, "col": col, "image_path": abs_img}
-
-                elif op == "add_nested_table":
-                    if row is None or col is None or not nested_rows or not nested_cols:
-                        return json.dumps({"error": "add_nested_table requires row, col, nested_rows, and nested_cols"})
-                    if not (1 <= row <= table.Rows.Count and 1 <= col <= table.Columns.Count):
-                        return json.dumps({"error": f"Cell ({row}, {col}) out of bounds"})
-                    if int(nested_rows) < 1 or int(nested_cols) < 1:
-                        return json.dumps({"error": "nested_rows and nested_cols must be >= 1"})
-                    cell_rng = table.Cell(row, col).Range
-                    cell_rng.Collapse(1)
-                    nested = doc.Tables.Add(cell_rng, int(nested_rows), int(nested_cols))
-                    if data:
-                        for ri, rdata in enumerate(data):
-                            if ri >= int(nested_rows):
-                                break
-                            for ci, val in enumerate(rdata):
-                                if ci >= int(nested_cols):
-                                    break
-                                if val is not None:
-                                    nested.Cell(ri + 1, ci + 1).Range.Text = str(val)
-                    result = {"row": row, "col": col, "nested_rows": int(nested_rows), "nested_cols": int(nested_cols)}
-
-                else:
-                    return json.dumps({
-                        "error": f"Unknown operation '{op}'. Use: get_info, set_cell, set_row, set_range, "
-                        "add_column, delete_column, add_row, delete_row, merge_cells, autofit, delete_table, "
-                        "insert_image_in_cell, add_nested_table"
-                    })
+                result, err = _execute_table_op(table, op, single_params)
+                if err:
+                    return json.dumps({"error": err})
             finally:
                 if track_changes:
                     doc.TrackRevisions = prev_tracking
@@ -2892,115 +2987,360 @@ async def word_live_list_cross_reference_items(
         return json.dumps({"error": describe_error(e)})
 
 
-async def word_live_insert_equation(
-    filename: str = None,
-    equation: str = "",
-    paragraph_index: int = None,
-    position: str = "end",
-    display_mode: bool = False,
-) -> str:
-    """[Windows only] Insert a mathematical equation into a Word document using UnicodeMath syntax.
+# LaTeX-like command to Unicode math symbol mapping.
+# Word's COM OMaths.Add + BuildUp doesn't process autocorrect entries,
+# so we pre-convert commands like \int, \sum to their Unicode equivalents.
+_UNICODE_MATH = {
+    # Greek lowercase
+    r"\alpha": "\u03B1", r"\beta": "\u03B2", r"\gamma": "\u03B3",
+    r"\delta": "\u03B4", r"\epsilon": "\u03B5", r"\varepsilon": "\u03B5",
+    r"\zeta": "\u03B6", r"\eta": "\u03B7", r"\theta": "\u03B8",
+    r"\vartheta": "\u03D1", r"\iota": "\u03B9", r"\kappa": "\u03BA",
+    r"\lambda": "\u03BB", r"\mu": "\u03BC", r"\nu": "\u03BD",
+    r"\xi": "\u03BE", r"\pi": "\u03C0", r"\rho": "\u03C1",
+    r"\sigma": "\u03C3", r"\varsigma": "\u03C2", r"\tau": "\u03C4",
+    r"\upsilon": "\u03C5", r"\phi": "\u03C6", r"\varphi": "\u03D5",
+    r"\chi": "\u03C7", r"\psi": "\u03C8", r"\omega": "\u03C9",
+    # Greek uppercase
+    r"\Gamma": "\u0393", r"\Delta": "\u0394", r"\Theta": "\u0398",
+    r"\Lambda": "\u039B", r"\Xi": "\u039E", r"\Pi": "\u03A0",
+    r"\Sigma": "\u03A3", r"\Upsilon": "\u03A5", r"\Phi": "\u03A6",
+    r"\Psi": "\u03A8", r"\Omega": "\u03A9",
+    # Operators / big operators
+    r"\int": "\u222B", r"\iint": "\u222C", r"\iiint": "\u222D",
+    r"\oint": "\u222E", r"\sum": "\u2211", r"\prod": "\u220F",
+    r"\coprod": "\u2210",
+    # Roots and radicals
+    r"\sqrt": "\u221A", r"\cbrt": "\u221B",
+    # Calculus / analysis
+    r"\partial": "\u2202", r"\nabla": "\u2207",
+    r"\infty": "\u221E",
+    # Logic / set theory
+    r"\forall": "\u2200", r"\exists": "\u2203", r"\nexists": "\u2204",
+    r"\in": "\u2208", r"\notin": "\u2209",
+    r"\subset": "\u2282", r"\supset": "\u2283",
+    r"\subseteq": "\u2286", r"\supseteq": "\u2287",
+    r"\cup": "\u222A", r"\cap": "\u2229",
+    r"\emptyset": "\u2205",
+    r"\neg": "\u00AC", r"\land": "\u2227", r"\lor": "\u2228",
+    # Arithmetic / relations
+    r"\pm": "\u00B1", r"\mp": "\u2213",
+    r"\times": "\u00D7", r"\div": "\u00F7", r"\cdot": "\u22C5",
+    r"\leq": "\u2264", r"\le": "\u2264",
+    r"\geq": "\u2265", r"\ge": "\u2265",
+    r"\neq": "\u2260", r"\ne": "\u2260",
+    r"\approx": "\u2248", r"\equiv": "\u2261", r"\cong": "\u2245",
+    r"\sim": "\u223C", r"\propto": "\u221D",
+    r"\ll": "\u226A", r"\gg": "\u226B",
+    # Arrows
+    r"\rightarrow": "\u2192", r"\leftarrow": "\u2190",
+    r"\leftrightarrow": "\u2194",
+    r"\Rightarrow": "\u21D2", r"\Leftarrow": "\u21D0",
+    r"\Leftrightarrow": "\u21D4",
+    r"\uparrow": "\u2191", r"\downarrow": "\u2193",
+    r"\mapsto": "\u21A6",
+    # Dots
+    r"\cdots": "\u22EF", r"\ldots": "\u2026", r"\vdots": "\u22EE",
+    r"\ddots": "\u22F1",
+    # Miscellaneous
+    r"\angle": "\u2220", r"\degree": "\u00B0",
+    r"\star": "\u22C6", r"\circ": "\u2218",
+    r"\bullet": "\u2022", r"\diamond": "\u22C4",
+    r"\triangle": "\u25B3",
+    r"\hbar": "\u210F", r"\ell": "\u2113",
+    r"\Re": "\u211C", r"\Im": "\u2124",
+    r"\aleph": "\u2135",
+    # Matrix (Word UnicodeMath uses ■ for matrix)
+    r"\matrix": "\u25A0", r"\pmatrix": "\u25A0",
+    # Function names (these stay as text but without backslash)
+    r"\lim": "lim", r"\sin": "sin", r"\cos": "cos", r"\tan": "tan",
+    r"\sec": "sec", r"\csc": "csc", r"\cot": "cot",
+    r"\arcsin": "arcsin", r"\arccos": "arccos", r"\arctan": "arctan",
+    r"\sinh": "sinh", r"\cosh": "cosh", r"\tanh": "tanh",
+    r"\log": "log", r"\ln": "ln", r"\exp": "exp",
+    r"\det": "det", r"\dim": "dim", r"\ker": "ker",
+    r"\min": "min", r"\max": "max", r"\inf": "inf", r"\sup": "sup",
+    r"\gcd": "gcd", r"\arg": "arg", r"\mod": "mod",
+}
 
-    LaTeX-like commands (e.g. \\int, \\sum, \\alpha) are automatically converted to
-    Unicode math symbols before insertion, ensuring proper rendering.
+_UNICODE_MATH_PATTERN = re.compile(
+    "(" + "|".join(re.escape(c) for c in sorted(_UNICODE_MATH.keys(), key=len, reverse=True)) + ")(?![a-zA-Z])"
+)
+
+_SUPERSCRIPT_CHARS = {
+    "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
+    "⁺": "+", "⁻": "-", "⁼": "=", "⁽": "(", "⁾": ")",
+    "ⁿ": "n", "ⁱ": "i", "ᵏ": "k", "ᵐ": "m", "ᵗ": "t", "ˣ": "x", "ʸ": "y",
+    "ᵃ": "a", "ᵇ": "b", "ᶜ": "c", "ᵈ": "d", "ᵉ": "e", "ᶠ": "f", "ᵍ": "g", "ʰ": "h",
+    "ʲ": "j", "ˡ": "l", "ᵒ": "o", "ᵖ": "p", "ʳ": "r", "ˢ": "s", "ᵘ": "u", "ᵛ": "v", "ʷ": "w", "ᶻ": "z",
+}
+_SUBSCRIPT_CHARS = {
+    "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4", "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9",
+    "₊": "+", "₋": "-", "₌": "=", "₍": "(", "₎": ")",
+    "ᵢ": "i", "ⱼ": "j", "ₖ": "k", "ₙ": "n", "ₘ": "m", "ₓ": "x",
+    "ₐ": "a", "ₑ": "e", "ₒ": "o", "ₚ": "p", "ᵣ": "r", "ₛ": "s", "ₜ": "t", "ᵤ": "u", "ᵥ": "v",
+}
+_VULGAR_FRACTIONS = {
+    "½": "1/2", "⅓": "1/3", "⅔": "2/3", "¼": "1/4", "¾": "3/4",
+    "⅕": "1/5", "⅖": "2/5", "⅗": "3/5", "⅘": "4/5",
+    "⅙": "1/6", "⅚": "5/6", "⅛": "1/8", "⅜": "3/8", "⅝": "5/8", "⅞": "7/8",
+}
+_UNICODE_SYMBOL_TOKENS = {
+    "\u2212": "-",
+    "∑": r"\sum", "∏": r"\prod", "∫": r"\int", "∬": r"\iint", "∭": r"\iiint", "∮": r"\oint",
+    "√": r"\sqrt", "∛": r"\cbrt", "∞": r"\infty",
+    "≤": r"\le", "≥": r"\ge", "≠": r"\ne", "≈": r"\approx", "≡": r"\equiv", "≅": r"\cong",
+    "±": r"\pm", "∓": r"\mp", "×": r"\times", "÷": r"\div", "·": r"\cdot", "⋅": r"\cdot",
+    "∂": r"\partial", "∇": r"\nabla",
+    "→": r"\rightarrow", "←": r"\leftarrow", "↔": r"\leftrightarrow",
+    "⇒": r"\Rightarrow", "⇐": r"\Leftarrow", "⇔": r"\Leftrightarrow",
+}
+
+
+def _normalize_unicode_math(text: str) -> str:
+    """Convert Unicode superscripts, subscripts, vulgar fractions, and math symbols to UnicodeMath syntax."""
+    if not text:
+        return text
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in _SUPERSCRIPT_CHARS:
+            buf = []
+            while i < n and text[i] in _SUPERSCRIPT_CHARS:
+                buf.append(_SUPERSCRIPT_CHARS[text[i]])
+                i += 1
+            s = "".join(buf)
+            out.append(f"^{s}" if len(s) == 1 else f"^({s})")
+        elif ch in _SUBSCRIPT_CHARS:
+            buf = []
+            while i < n and text[i] in _SUBSCRIPT_CHARS:
+                buf.append(_SUBSCRIPT_CHARS[text[i]])
+                i += 1
+            s = "".join(buf)
+            out.append(f"_{s}" if len(s) == 1 else f"_({s})")
+        elif ch in _VULGAR_FRACTIONS:
+            out.append(_VULGAR_FRACTIONS[ch])
+            i += 1
+        elif ch in _UNICODE_SYMBOL_TOKENS:
+            tok = _UNICODE_SYMBOL_TOKENS[ch]
+            out.append(tok)
+            i += 1
+            if tok.startswith("\\") and i < n and text[i].isascii() and text[i].isalpha():
+                out.append(" ")
+        else:
+            out.append(ch)
+            i += 1
+
+    # Remove spaces around '/' before bracket matching so spaced fractions normalize cleanly.
+    chars = list(re.sub(r"\s*/\s*", "/", "".join(out)))
+
+    # Convert LaTeX _{...} / ^{...} to UnicodeMath _(...) / ^(...) while keeping standalone braces intact.
+    brace_stack = []
+    for idx, c in enumerate(chars):
+        if c == "{" and idx > 0 and chars[idx - 1] in ("_", "^"):
+            chars[idx] = "("
+            brace_stack.append(True)
+        elif c == "{":
+            brace_stack.append(False)
+        elif c == "}" and brace_stack:
+            if brace_stack.pop():
+                chars[idx] = ")"
+
+    # Convert outermost [...] directly adjacent to '/' into (...) for Word UnicodeMath fraction grouping.
+    m = len(chars)
+    for idx, c in enumerate(chars):
+        if c != "/":
+            continue
+        if idx > 0 and chars[idx - 1] == "]":
+            depth = 0
+            for j in range(idx - 1, -1, -1):
+                if chars[j] == "]":
+                    depth += 1
+                elif chars[j] == "[":
+                    depth -= 1
+                    if depth == 0:
+                        chars[j] = "("
+                        chars[idx - 1] = ")"
+                        break
+        if idx + 1 < m and chars[idx + 1] == "[":
+            depth = 0
+            for j in range(idx + 1, m):
+                if chars[j] == "[":
+                    depth += 1
+                elif chars[j] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        chars[idx + 1] = "("
+                        chars[j] = ")"
+                        break
+
+    return "".join(chars)
+
+
+def _prepare_equation_text(text: str, normalize_unicode: bool = True) -> str:
+    """Normalize Unicode math notation (optional) and convert backslash commands to Unicode symbols."""
+    prepared = _normalize_unicode_math(text) if normalize_unicode else text
+    return _UNICODE_MATH_PATTERN.sub(lambda m: _UNICODE_MATH[m.group(1)], prepared)
+
+
+def _find_paragraph_index(doc, rng) -> Optional[int]:
+    """Return 1-based document paragraph index for a Word Range, or None."""
+    try:
+        p_rng = rng.Paragraphs(1).Range
+        cnt = doc.Range(0, p_rng.End).Paragraphs.Count
+        if isinstance(cnt, int) and cnt >= 1:
+            return cnt
+    except Exception:
+        pass
+    try:
+        target_start = rng.Start
+        for idx, para in enumerate(doc.Paragraphs, 1):
+            if para.Range.Start <= target_start <= para.Range.End:
+                return idx
+    except Exception:
+        pass
+    return None
+
+
+async def word_live_insert_equation(
+    filename: Optional[str] = None,
+    equation: str = "",
+    paragraph_index: Optional[int] = None,
+    position: str = "end",
+    display_mode: Optional[bool] = None,
+    find_text: Optional[str] = None,
+    display_type: str = "display",
+    equation_number: Optional[str] = None,
+    normalize_unicode: bool = True,
+    operations: Optional[List[Dict[str, Any]]] = None,
+    suppress_screen_update: bool = True,
+) -> str:
+    """[Windows only] Insert or convert mathematical equations in an open Word document using UnicodeMath/OMML.
+
+    Supports inserting standalone display/inline equations, converting existing inline math text
+    via `find_text` (optionally scoped to `paragraph_index`), IEEE right-aligned `equation_number`
+    tabs (e.g. `"(1)"`), automatic Unicode math normalization (`normalize_unicode=True`), and
+    high-throughput batch `operations` executed in one undo record.
 
     Args:
-        filename: Document name (uses active document if None).
-        equation: Equation text in UnicodeMath syntax. Examples:
-            Simple: "x^2 + y^2 = z^2", "E = mc^2"
-            Fractions: "(a+b)/(c+d)"
-            Square root: "\\sqrt(x^2+y^2)"
-            Greek letters: "\\alpha + \\beta = \\gamma"
-            Integrals: "\\int_0^\\infty e^(-x^2) dx"
-            Summation: "\\sum_(i=1)^n i^2"
-            Matrix: "\\matrix(a&b@c&d)"
-            Taylor series: "f(x) = \\sum_(n=0)^\\infty (f^((n))(a))/(n!) (x-a)^n"
-        paragraph_index: Insert after this paragraph (1-based). None = use position.
-        position: "start" or "end" of document. Ignored if paragraph_index given.
-        display_mode: If True, equation is centered on its own line (display style).
-            If False, equation is inline with surrounding text.
+        filename: Document name or path (None = active document).
+        equation: Equation text in UnicodeMath or LaTeX-like syntax (optional if `find_text` is used).
+        paragraph_index: 1-based paragraph index to insert after, or scope `find_text` replacement.
+        position: "start" or "end" of document when `paragraph_index` and `find_text` are omitted.
+        display_mode: Optional legacy flag (True = display/0, False = inline/1); overrides `display_type` when set.
+        find_text: Existing text in the document (or target paragraph) to convert in-place to an OMath equation.
+        display_type: "display" (WdOMathType=0, default) or "inline" (WdOMathType=1).
+        equation_number: Optional IEEE equation label such as "(1)" placed with center + right tab stops.
+        normalize_unicode: Convert Unicode superscripts, subscripts, fractions, and symbols before BuildUp (default True).
+        operations: Optional list of equation dicts (`equation`, `find_text`, `paragraph_index`, `position`,
+            `display_type`, `display_mode`, `equation_number`, `normalize_unicode`, `match_case`) for batch execution.
+        suppress_screen_update: Temporarily disable `app.ScreenUpdating` during batch execution (default True).
 
     Returns:
-        JSON with success status and equation details.
+        JSON with success status, inserted/converted equation count, and total `omath_count`.
     """
-    # LaTeX-like command to Unicode math symbol mapping.
-    # Word's COM OMaths.Add + BuildUp doesn't process autocorrect entries,
-    # so we must pre-convert commands like \int, \sum to their Unicode equivalents.
-    UNICODE_MATH = {
-        # Greek lowercase
-        r"\alpha": "\u03B1", r"\beta": "\u03B2", r"\gamma": "\u03B3",
-        r"\delta": "\u03B4", r"\epsilon": "\u03B5", r"\varepsilon": "\u03B5",
-        r"\zeta": "\u03B6", r"\eta": "\u03B7", r"\theta": "\u03B8",
-        r"\vartheta": "\u03D1", r"\iota": "\u03B9", r"\kappa": "\u03BA",
-        r"\lambda": "\u03BB", r"\mu": "\u03BC", r"\nu": "\u03BD",
-        r"\xi": "\u03BE", r"\pi": "\u03C0", r"\rho": "\u03C1",
-        r"\sigma": "\u03C3", r"\varsigma": "\u03C2", r"\tau": "\u03C4",
-        r"\upsilon": "\u03C5", r"\phi": "\u03C6", r"\varphi": "\u03D5",
-        r"\chi": "\u03C7", r"\psi": "\u03C8", r"\omega": "\u03C9",
-        # Greek uppercase
-        r"\Gamma": "\u0393", r"\Delta": "\u0394", r"\Theta": "\u0398",
-        r"\Lambda": "\u039B", r"\Xi": "\u039E", r"\Pi": "\u03A0",
-        r"\Sigma": "\u03A3", r"\Upsilon": "\u03A5", r"\Phi": "\u03A6",
-        r"\Psi": "\u03A8", r"\Omega": "\u03A9",
-        # Operators / big operators
-        r"\int": "\u222B", r"\iint": "\u222C", r"\iiint": "\u222D",
-        r"\oint": "\u222E", r"\sum": "\u2211", r"\prod": "\u220F",
-        r"\coprod": "\u2210",
-        # Roots and radicals
-        r"\sqrt": "\u221A", r"\cbrt": "\u221B",
-        # Calculus / analysis
-        r"\partial": "\u2202", r"\nabla": "\u2207",
-        r"\infty": "\u221E",
-        # Logic / set theory
-        r"\forall": "\u2200", r"\exists": "\u2203", r"\nexists": "\u2204",
-        r"\in": "\u2208", r"\notin": "\u2209",
-        r"\subset": "\u2282", r"\supset": "\u2283",
-        r"\subseteq": "\u2286", r"\supseteq": "\u2287",
-        r"\cup": "\u222A", r"\cap": "\u2229",
-        r"\emptyset": "\u2205",
-        r"\neg": "\u00AC", r"\land": "\u2227", r"\lor": "\u2228",
-        # Arithmetic / relations
-        r"\pm": "\u00B1", r"\mp": "\u2213",
-        r"\times": "\u00D7", r"\div": "\u00F7", r"\cdot": "\u22C5",
-        r"\leq": "\u2264", r"\geq": "\u2265", r"\neq": "\u2260",
-        r"\approx": "\u2248", r"\equiv": "\u2261", r"\cong": "\u2245",
-        r"\sim": "\u223C", r"\propto": "\u221D",
-        r"\ll": "\u226A", r"\gg": "\u226B",
-        # Arrows
-        r"\rightarrow": "\u2192", r"\leftarrow": "\u2190",
-        r"\leftrightarrow": "\u2194",
-        r"\Rightarrow": "\u21D2", r"\Leftarrow": "\u21D0",
-        r"\Leftrightarrow": "\u21D4",
-        r"\uparrow": "\u2191", r"\downarrow": "\u2193",
-        r"\mapsto": "\u21A6",
-        # Dots
-        r"\cdots": "\u22EF", r"\ldots": "\u2026", r"\vdots": "\u22EE",
-        r"\ddots": "\u22F1",
-        # Miscellaneous
-        r"\angle": "\u2220", r"\degree": "\u00B0",
-        r"\star": "\u22C6", r"\circ": "\u2218",
-        r"\bullet": "\u2022", r"\diamond": "\u22C4",
-        r"\triangle": "\u25B3",
-        r"\hbar": "\u210F", r"\ell": "\u2113",
-        r"\Re": "\u211C", r"\Im": "\u2124",
-        r"\aleph": "\u2135",
-        # Matrix (Word UnicodeMath uses ■ for matrix)
-        r"\matrix": "\u25A0", r"\pmatrix": "\u25A0",
-        # Function names (these stay as text but without backslash)
-        r"\lim": "lim", r"\sin": "sin", r"\cos": "cos", r"\tan": "tan",
-        r"\sec": "sec", r"\csc": "csc", r"\cot": "cot",
-        r"\arcsin": "arcsin", r"\arccos": "arccos", r"\arctan": "arctan",
-        r"\sinh": "sinh", r"\cosh": "cosh", r"\tanh": "tanh",
-        r"\log": "log", r"\ln": "ln", r"\exp": "exp",
-        r"\det": "det", r"\dim": "dim", r"\ker": "ker",
-        r"\min": "min", r"\max": "max", r"\inf": "inf", r"\sup": "sup",
-        r"\gcd": "gcd", r"\arg": "arg", r"\mod": "mod",
-    }
     if _MAC_AVAILABLE:
         return json.dumps({"error": "word_live_insert_equation is not yet implemented on macOS"})
 
     if sys.platform != "win32":
         return json.dumps({"error": "Live editing is only available on Windows"})
+
+    def _resolve_omath_type(dt: Optional[str], dm: Optional[bool], default_inline: bool = False) -> tuple[int, Optional[str]]:
+        if dm is not None:
+            return (0 if dm else 1), None
+        val = (dt or ("inline" if default_inline else "display")).lower()
+        if val == "display":
+            return 0, None  # wdOMathDisplay
+        if val == "inline":
+            return 1, None  # wdOMathInline
+        return 0, f"Invalid display_type '{dt}'. Use: display, inline"
+
+    def _add_omath(doc, target_rng, raw_eq: str, omath_type: int, norm: bool):
+        eq_text = _prepare_equation_text(raw_eq, normalize_unicode=norm)
+        target_rng.Text = eq_text
+        added = doc.OMaths.Add(target_rng)
+        if added is not None and isinstance(getattr(getattr(added, "OMaths", None), "Count", None), int) and added.OMaths.Count >= 1:
+            om = added.OMaths(1)
+        else:
+            om = doc.OMaths(doc.OMaths.Count)
+        om.Type = omath_type
+        om.BuildUp()
+        return om
+
+    def _apply_one_equation(doc, op: Dict[str, Any]) -> tuple[bool, Optional[str]]:
+        op_find = op.get("find_text")
+        op_eq = op.get("equation") or ""
+        op_pidx = op.get("paragraph_index")
+        op_pos = op.get("position", "end")
+        op_norm = bool(op.get("normalize_unicode", True))
+        op_eq_num = op.get("equation_number")
+        omath_type, err = _resolve_omath_type(op.get("display_type"), op.get("display_mode"), default_inline=bool(op_find))
+        if err:
+            return False, err
+
+        if op_pidx is not None and (op_pidx < 1 or op_pidx > doc.Paragraphs.Count):
+            return False, f"paragraph_index {op_pidx} out of range (1-{doc.Paragraphs.Count})"
+
+        if op_find:
+            sr = doc.Paragraphs(op_pidx).Range.Duplicate if op_pidx is not None else doc.Content.Duplicate
+            sr.Find.ClearFormatting()
+            found = sr.Find.Execute(
+                FindText=op_find,
+                MatchCase=bool(op.get("match_case", True)),
+                Forward=True,
+                Wrap=0,
+            )
+            if not found:
+                return False, None  # skipped (not found)
+            _add_omath(doc, sr, op_eq or op_find, omath_type, op_norm)
+            return True, None
+
+        if not op_eq or not str(op_eq).strip():
+            return False, "equation text is required"
+
+        if op_pidx is not None:
+            rng = doc.Paragraphs(op_pidx).Range
+            rng.Collapse(0)
+            rng.InsertParagraphAfter()
+            rng.Collapse(0)
+        elif op_pos == "start":
+            rng = doc.Paragraphs(1).Range
+            rng.Collapse(1)
+            rng.InsertParagraphBefore()
+            rng = doc.Paragraphs(1).Range
+            rng.Collapse(1)
+        else:
+            rng = doc.Content
+            rng.Collapse(0)
+            rng.InsertParagraphAfter()
+            rng.Collapse(0)
+
+        if op_eq_num:
+            try:
+                ps = doc.PageSetup
+                text_width = float(ps.PageWidth - ps.LeftMargin - ps.RightMargin)
+            except Exception:
+                text_width = 468.0
+            try:
+                para = rng.Paragraphs(1)
+                pf = para.Format
+                pf.Alignment = 0
+                pf.TabStops.ClearAll()
+                pf.TabStops.Add(Position=text_width / 2.0, Alignment=1, Leader=0)  # center
+                pf.TabStops.Add(Position=text_width, Alignment=2, Leader=0)        # right
+            except Exception:
+                pass
+            rng.Text = "\t"
+            rng.Collapse(0)
+            om = _add_omath(doc, rng, op_eq, omath_type, op_norm)
+            after_rng = om.Range.Duplicate
+            after_rng.Collapse(0)
+            after_rng.InsertAfter(f"\t{op_eq_num}")
+        else:
+            _add_omath(doc, rng, op_eq, omath_type, op_norm)
+        return True, None
 
     try:
         from word_document_server.core.word_com import get_word_app, find_document, undo_record
@@ -3008,62 +3348,177 @@ async def word_live_insert_equation(
         app = get_word_app()
         doc = find_document(app, filename)
 
-        if not equation or not equation.strip():
-            return json.dumps({"error": "equation text is required"})
+        if operations is not None:
+            if not isinstance(operations, list) or not operations:
+                return json.dumps({"error": "operations must be a non-empty list of dicts"})
+            inserted = 0
+            skipped = 0
+            with undo_record(app, "MCP: Batch Insert Equations", doc):
+                if suppress_screen_update:
+                    app.ScreenUpdating = False
+                try:
+                    for idx, op in enumerate(operations):
+                        ok, err = _apply_one_equation(doc, op)
+                        if err:
+                            return json.dumps({"error": f"operations[{idx}]: {err}"})
+                        if ok:
+                            inserted += 1
+                        else:
+                            skipped += 1
+                finally:
+                    if suppress_screen_update:
+                        app.ScreenUpdating = True
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "operations_executed": len(operations),
+                "equations_inserted": inserted,
+                "skipped": skipped,
+                "omath_count": doc.OMaths.Count,
+            }, ensure_ascii=False)
 
+        single_op = {
+            "equation": equation,
+            "paragraph_index": paragraph_index,
+            "position": position,
+            "display_mode": display_mode,
+            "find_text": find_text,
+            "display_type": display_type,
+            "equation_number": equation_number,
+            "normalize_unicode": normalize_unicode,
+        }
         with undo_record(app, "MCP: Insert Equation", doc):
-            # Determine insertion range
-            if paragraph_index is not None:
-                if paragraph_index < 1 or paragraph_index > doc.Paragraphs.Count:
-                    return json.dumps({
-                        "error": f"paragraph_index {paragraph_index} out of range (1-{doc.Paragraphs.Count})"
-                    })
-                rng = doc.Paragraphs(paragraph_index).Range
-                rng.Collapse(0)  # After the paragraph
-                rng.InsertParagraphAfter()
-                rng.Collapse(0)
-            elif position == "start":
-                rng = doc.Paragraphs(1).Range
-                rng.Collapse(1)  # Before first paragraph
-                rng.InsertParagraphBefore()
-                rng = doc.Paragraphs(1).Range
-                rng.Collapse(1)
-            else:  # "end"
-                rng = doc.Content
-                rng.Collapse(0)  # After last content
-                rng.InsertParagraphAfter()
-                rng.Collapse(0)
+            ok, err = _apply_one_equation(doc, single_op)
+            if err:
+                return json.dumps({"error": err})
+            if not ok:
+                return json.dumps({"error": f"find_text '{find_text}' not found"})
 
-            # Convert LaTeX-like commands to Unicode math symbols.
-            # Sort by length descending so longer matches take priority
-            # (e.g. \iint before \int, \infty before \in).
-            # Use negative lookahead (?![a-zA-Z]) to avoid partial matches.
-            _commands = sorted(UNICODE_MATH.keys(), key=len, reverse=True)
-            _pattern = '|'.join(re.escape(c) for c in _commands)
-            _pattern = f'({_pattern})(?![a-zA-Z])'
-            eq_text = re.sub(_pattern, lambda m: UNICODE_MATH[m.group(1)], equation)
-
-            # Insert the converted equation text
-            rng.Text = eq_text
-
-            # Convert to OMath
-            doc.OMaths.Add(rng)
-            omath = doc.OMaths(doc.OMaths.Count)
-
-            # Set display mode (centered on own line) vs inline
-            if display_mode:
-                omath.Type = 1  # wdOMathDisplay
-            else:
-                omath.Type = 0  # wdOMathInline
-
-            # Build up the equation (render UnicodeMath to formatted equation)
-            omath.BuildUp()
-
+        omath_type, _ = _resolve_omath_type(display_type, display_mode, default_inline=bool(find_text))
         return json.dumps({
             "success": True,
             "document": doc.Name,
-            "equation": equation,
-            "display_mode": display_mode,
+            "equation": equation or find_text,
+            "display_type": "display" if omath_type == 0 else "inline",
+            "display_mode": omath_type == 0,
+            "equation_number": equation_number,
+            "omath_count": doc.OMaths.Count,
+        }, ensure_ascii=False)
+
+    except Exception as e:
+        return json.dumps({"error": describe_error(e)})
+
+
+async def word_live_manage_equations(
+    filename: Optional[str] = None,
+    action: str = "list",
+    equation_index: Optional[int] = None,
+    equation_text: Optional[str] = None,
+    display_type: Optional[str] = None,
+    normalize_unicode: bool = True,
+    plain_text: Optional[str] = None,
+) -> str:
+    """[Windows only] List, update, delete, or convert OMML equations in an open Word document.
+
+    Operates on `doc.OMaths` using 1-based indices. Mutating actions (`update`, `delete`,
+    `convert_to_text`) are wrapped in a single undoable Word record.
+
+    Args:
+        filename: Document name or path (None = active document).
+        action: Operation to perform: "list", "update", "delete", or "convert_to_text".
+        equation_index: 1-based OMath index (required for "update", "delete", and "convert_to_text").
+        equation_text: Replacement equation text for action="update".
+        display_type: Optional display mode for action="update": "display" (0) or "inline" (1).
+        normalize_unicode: Normalize Unicode math symbols before BuildUp on "update" (default True).
+        plain_text: Optional replacement plain text for action="convert_to_text" (defaults to existing equation text).
+
+    Returns:
+        JSON string with equation list or mutation result.
+    """
+    if _MAC_AVAILABLE:
+        return json.dumps({"error": "word_live_manage_equations is not yet implemented on macOS"})
+    if sys.platform != "win32":
+        return json.dumps({"error": "Live editing is only available on Windows"})
+
+    act = (action or "list").lower()
+    if act not in ("list", "update", "delete", "convert_to_text"):
+        return json.dumps({"error": f"Invalid action '{action}'. Use: list, update, delete, convert_to_text"})
+
+    if display_type is not None and display_type.lower() not in ("display", "inline"):
+        return json.dumps({"error": f"Invalid display_type '{display_type}'. Use: display, inline"})
+
+    try:
+        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+        total = doc.OMaths.Count
+
+        if act == "list":
+            items = []
+            for idx in range(1, total + 1):
+                om = doc.OMaths(idx)
+                txt = (getattr(om.Range, "Text", "") or "").rstrip("\r\x07")
+                om_type = getattr(om, "Type", 0)
+                items.append({
+                    "index": idx,
+                    "text": txt,
+                    "display_type": "display" if om_type == 0 else "inline",
+                    "paragraph_index": _find_paragraph_index(doc, om.Range),
+                })
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "equations": items,
+                "count": len(items),
+            }, ensure_ascii=False)
+
+        if equation_index is None or equation_index < 1 or equation_index > total:
+            return json.dumps({"error": f"equation_index {equation_index} out of range (1-{total})"})
+
+        om = doc.OMaths(equation_index)
+
+        if act == "update":
+            if equation_text is None and display_type is None:
+                return json.dumps({"error": "Provide equation_text and/or display_type for action='update'"})
+            with undo_record(app, f"MCP: Update Equation {equation_index}", doc):
+                if equation_text is not None:
+                    om.Range.Text = _prepare_equation_text(equation_text, normalize_unicode=normalize_unicode)
+                if display_type is not None:
+                    om.Type = 0 if display_type.lower() == "display" else 1
+                om.BuildUp()
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "update",
+                "equation_index": equation_index,
+                "display_type": "display" if getattr(om, "Type", 0) == 0 else "inline",
+                "text": (getattr(om.Range, "Text", "") or "").rstrip("\r\x07"),
+            }, ensure_ascii=False)
+
+        if act == "delete":
+            with undo_record(app, f"MCP: Delete Equation {equation_index}", doc):
+                om.Range.Delete()
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "delete",
+                "deleted_index": equation_index,
+                "omath_count": doc.OMaths.Count,
+            }, ensure_ascii=False)
+
+        # act == "convert_to_text"
+        with undo_record(app, f"MCP: Convert Equation {equation_index} to Text", doc):
+            rng = om.Range.Duplicate
+            replacement = plain_text if plain_text is not None else (getattr(om.Range, "Text", "") or "").rstrip("\r\x07")
+            om.Remove()
+            rng.Text = replacement
+        return json.dumps({
+            "success": True,
+            "document": doc.Name,
+            "action": "convert_to_text",
+            "equation_index": equation_index,
+            "text": replacement,
             "omath_count": doc.OMaths.Count,
         }, ensure_ascii=False)
 
@@ -3358,8 +3813,10 @@ async def word_live_insert_toc(
     use_hyperlinks: bool = True,
     include_page_numbers: bool = True,
     right_align_page_numbers: bool = True,
+    action: str = "insert",
+    toc_index: Optional[int] = None,
 ) -> str:
-    """[Windows only] Insert a Table of Contents, Table of Figures, or Table of Tables."""
+    """[Windows only] Insert, list, delete, or replace a Table of Contents, Table of Figures, or Table of Tables."""
     if _MAC_AVAILABLE:
         return json.dumps({"error": "word_live_insert_toc is not yet implemented on macOS"})
     if sys.platform != "win32":
@@ -3369,11 +3826,105 @@ async def word_live_insert_toc(
     if toc_type_lower not in ("toc", "figures", "tables"):
         return json.dumps({"error": f"Invalid toc_type '{toc_type}'. Use: toc, figures, tables"})
 
+    act = (action or "insert").lower()
+    if act not in ("insert", "list", "delete", "replace"):
+        return json.dumps({"error": f"Invalid action '{action}'. Use: insert, list, delete, replace"})
+
     try:
         from word_document_server.core.word_com import get_word_app, find_document, undo_record
 
         app = get_word_app()
         doc = find_document(app, filename)
+        coll = doc.TablesOfContents if toc_type_lower == "toc" else doc.TablesOfFigures
+
+        if act == "list":
+            items = []
+            for i in range(1, coll.Count + 1):
+                entry = coll(i)
+                item = {
+                    "index": i,
+                    "range_start": getattr(entry.Range, "Start", None),
+                    "range_end": getattr(entry.Range, "End", None),
+                    "text_preview": (getattr(entry.Range, "Text", "") or "").strip()[:120],
+                }
+                if toc_type_lower != "toc":
+                    item["caption"] = getattr(entry, "Caption", None)
+                items.append(item)
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "toc_type": toc_type_lower,
+                "action": "list",
+                "items": items,
+                "count": len(items),
+            }, ensure_ascii=False)
+
+        if act == "delete":
+            idx = toc_index if toc_index is not None else 1
+            if idx < 1 or idx > coll.Count:
+                return json.dumps({"error": f"toc_index {idx} out of range (1-{coll.Count})"})
+            with undo_record(app, "MCP: Delete TOC", doc):
+                coll(idx).Delete()
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "toc_type": toc_type_lower,
+                "action": "delete",
+                "deleted_index": idx,
+                "toc_count": doc.TablesOfContents.Count,
+                "tof_count": doc.TablesOfFigures.Count,
+            }, ensure_ascii=False)
+
+        def _add_toc_at(rng) -> Optional[str]:
+            if toc_type_lower == "toc":
+                doc.TablesOfContents.Add(
+                    Range=rng,
+                    UseHeadingStyles=True,
+                    UpperHeadingLevel=upper_heading_level,
+                    LowerHeadingLevel=lower_heading_level,
+                    UseHyperlinks=use_hyperlinks,
+                    IncludePageNumbers=include_page_numbers,
+                    RightAlignPageNumbers=right_align_page_numbers,
+                )
+                return None
+            lbl = caption_label or ("Gambar" if toc_type_lower == "figures" else "Tabel")
+            _ensure_caption_label(app, lbl)
+            doc.TablesOfFigures.Add(
+                Range=rng,
+                Caption=lbl,
+                IncludeLabel=True,
+                UseHyperlinks=use_hyperlinks,
+                IncludePageNumbers=include_page_numbers,
+                RightAlignPageNumbers=right_align_page_numbers,
+            )
+            return lbl
+
+        if act == "replace":
+            idx = toc_index if toc_index is not None else 1
+            if idx < 1 or idx > coll.Count:
+                return json.dumps({"error": f"toc_index {idx} out of range (1-{coll.Count})"})
+            if paragraph_index is not None and (paragraph_index < 1 or paragraph_index > doc.Paragraphs.Count):
+                return json.dumps({"error": f"paragraph_index {paragraph_index} out of range (1-{doc.Paragraphs.Count})"})
+            with undo_record(app, "MCP: Replace TOC", doc):
+                target_obj = coll(idx)
+                saved_pos = int(target_obj.Range.Start)
+                target_obj.Delete()
+                if paragraph_index is not None:
+                    rng = doc.Paragraphs(paragraph_index).Range
+                    rng.Collapse(1)
+                else:
+                    rng = doc.Range(saved_pos, saved_pos)
+                label_used = _add_toc_at(rng)
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "toc_type": toc_type_lower,
+                "action": "replace",
+                "replaced_index": idx,
+                "caption_label": label_used,
+                "toc_count": doc.TablesOfContents.Count,
+                "tof_count": doc.TablesOfFigures.Count,
+            }, ensure_ascii=False)
 
         if paragraph_index is not None:
             if paragraph_index < 1 or paragraph_index > doc.Paragraphs.Count:
@@ -3392,33 +3943,13 @@ async def word_live_insert_toc(
             rng.Collapse(1)
 
         with undo_record(app, "MCP: Insert TOC", doc):
-            if toc_type_lower == "toc":
-                doc.TablesOfContents.Add(
-                    Range=rng,
-                    UseHeadingStyles=True,
-                    UpperHeadingLevel=upper_heading_level,
-                    LowerHeadingLevel=lower_heading_level,
-                    UseHyperlinks=use_hyperlinks,
-                    IncludePageNumbers=include_page_numbers,
-                    RightAlignPageNumbers=right_align_page_numbers,
-                )
-                label_used = None
-            else:
-                label_used = caption_label or ("Gambar" if toc_type_lower == "figures" else "Tabel")
-                _ensure_caption_label(app, label_used)
-                doc.TablesOfFigures.Add(
-                    Range=rng,
-                    Caption=label_used,
-                    IncludeLabel=True,
-                    UseHyperlinks=use_hyperlinks,
-                    IncludePageNumbers=include_page_numbers,
-                    RightAlignPageNumbers=right_align_page_numbers,
-                )
+            label_used = _add_toc_at(rng)
 
         return json.dumps({
             "success": True,
             "document": doc.Name,
             "toc_type": toc_type_lower,
+            "action": "insert",
             "caption_label": label_used,
             "toc_count": doc.TablesOfContents.Count,
             "tof_count": doc.TablesOfFigures.Count,
@@ -3461,6 +3992,11 @@ async def word_live_manage_style(
     keep_together: Optional[bool] = None,
     enable_numbering: Optional[bool] = None,
     number_prefix: Optional[str] = None,
+    outline_level: Optional[Union[int, str]] = None,
+    trailing_character: Optional[str] = None,
+    number_position_cm: Optional[float] = None,
+    text_position_cm: Optional[float] = None,
+    tab_stops: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """[Windows only] List, get, create, update, or delete Word styles in an open document."""
     if _MAC_AVAILABLE:
@@ -3486,6 +4022,29 @@ async def word_live_manage_style(
     rule_lower = line_spacing_rule.lower() if line_spacing_rule else None
     if rule_lower is not None and rule_lower not in ("multiple", "exact", "at_least"):
         return json.dumps({"error": f"Invalid line_spacing_rule '{line_spacing_rule}'. Use: multiple, exact, at_least"})
+
+    outline_val = None
+    if outline_level is not None:
+        if isinstance(outline_level, str):
+            ol_s = outline_level.strip().lower()
+            if ol_s in ("body_text", "body"):
+                outline_val = 10  # wdOutlineLevelBodyText
+            else:
+                try:
+                    outline_val = int(ol_s)
+                except ValueError:
+                    return json.dumps({"error": f"Invalid outline_level '{outline_level}'. Use 1-9 or 'body_text'"})
+        else:
+            outline_val = int(outline_level)
+        if not (1 <= outline_val <= 10):
+            return json.dumps({"error": f"outline_level must be 1-9 or 'body_text' (10), got {outline_level}"})
+
+    trailing_map = {"tab": 0, "space": 1, "none": 2}
+    trailing_val = None
+    if trailing_character is not None:
+        trailing_val = trailing_map.get(trailing_character.lower())
+        if trailing_val is None:
+            return json.dumps({"error": f"Invalid trailing_character '{trailing_character}'. Use: tab, space, none"})
 
     color_int = None
     if color_rgb is not None:
@@ -3517,7 +4076,7 @@ async def word_live_manage_style(
             }
             if getattr(s, "Type", 1) == 1:
                 pf = s.ParagraphFormat
-                info["paragraph"] = {
+                p_info = {
                     "alignment": align_rev.get(pf.Alignment, pf.Alignment),
                     "line_spacing_rule": pf.LineSpacingRule,
                     "line_spacing": pf.LineSpacing,
@@ -3528,6 +4087,10 @@ async def word_live_manage_style(
                     "keep_with_next": bool(pf.KeepWithNext),
                     "keep_together": bool(pf.KeepTogether),
                 }
+                ol = getattr(pf, "OutlineLevel", None)
+                if isinstance(ol, int) and 1 <= ol <= 10:
+                    p_info["outline_level"] = "body_text" if ol == 10 else ol
+                info["paragraph"] = p_info
             return info
 
         if act == "list":
@@ -3605,27 +4168,53 @@ async def word_live_manage_style(
                     pf.KeepWithNext = bool(keep_with_next)
                 if keep_together is not None:
                     pf.KeepTogether = bool(keep_together)
+                if outline_val is not None:
+                    pf.OutlineLevel = outline_val
+                if tab_stops:
+                    tab_align_map = {"left": 0, "center": 1, "right": 2, "decimal": 3, "bar": 4}
+                    tab_leader_map = {"none": 0, "dots": 1, "dashes": 2, "lines": 3}
+                    for ts in tab_stops:
+                        pos_pt = float(ts["position_pt"]) if "position_pt" in ts else float(ts["position_cm"]) * _PT_PER_CM
+                        t_align = tab_align_map.get(str(ts.get("alignment", "left")).lower(), 0)
+                        t_leader = tab_leader_map.get(str(ts.get("leader", "none")).lower(), 0)
+                        pf.TabStops.Add(Position=pos_pt, Alignment=t_align, Leader=t_leader)
 
+                has_lv_layout = any(x is not None for x in (trailing_val, number_position_cm, text_position_cm))
                 if enable_numbering is False:
                     style.LinkToListTemplate(ListTemplate=None)
-                elif enable_numbering is True or number_prefix is not None:
+                elif enable_numbering is True or number_prefix is not None or has_lv_layout:
                     m = re.search(r"(\d+)\s*$", style.NameLocal)
                     level = max(1, min(9, int(m.group(1)))) if m else 1
                     lt = None
-                    if level > 1:
-                        try:
-                            lt = doc.Styles(-2).ListTemplate  # reuse Heading 1 ListTemplate if linked
-                        except Exception:
-                            lt = None
-                    if lt is None:
-                        lt = doc.ListTemplates.Add(OutlineNumbered=True)
-                    lv = lt.ListLevels(level)
-                    num_tokens = ".".join(f"%{i}" for i in range(1, level + 1))
-                    lv.NumberFormat = f"{number_prefix or ''}{num_tokens}"
-                    lv.NumberStyle = 0  # wdListNumberStyleArabic
-                    lv.StartAt = 1
-                    lv.LinkedStyle = style.NameLocal
-                    style.LinkToListTemplate(ListTemplate=lt, ListLevelNumber=level)
+                    if enable_numbering is True or number_prefix is not None:
+                        if level > 1:
+                            try:
+                                lt = doc.Styles(-2).ListTemplate  # reuse Heading 1 ListTemplate if linked
+                            except Exception:
+                                lt = None
+                        if lt is None:
+                            lt = doc.ListTemplates.Add(OutlineNumbered=True)
+                        lv = lt.ListLevels(level)
+                        num_tokens = ".".join(f"%{i}" for i in range(1, level + 1))
+                        lv.NumberFormat = f"{number_prefix or ''}{num_tokens}"
+                        lv.NumberStyle = 0  # wdListNumberStyleArabic
+                        lv.StartAt = 1
+                        lv.LinkedStyle = style.NameLocal
+                        style.LinkToListTemplate(ListTemplate=lt, ListLevelNumber=level)
+                    else:
+                        lt = getattr(style, "ListTemplate", None)
+                        lv = lt.ListLevels(level) if lt is not None else None
+                    if lv is not None:
+                        if trailing_val is not None:
+                            lv.TrailingCharacter = trailing_val
+                        if number_position_cm is not None:
+                            lv.NumberPosition = float(number_position_cm) * _PT_PER_CM
+                        if text_position_cm is not None:
+                            tp_pt = float(text_position_cm) * _PT_PER_CM
+                            lv.TextPosition = tp_pt
+                            lv.TabPosition = 0 if trailing_val in (1, 2) else tp_pt
+                        elif trailing_val in (1, 2):
+                            lv.TabPosition = 0
 
         if act == "create":
             exists = False

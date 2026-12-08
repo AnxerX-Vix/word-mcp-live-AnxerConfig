@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "word-mcp-live",
   "version": "1.6.22",
-  "description": "The only MCP server that edits Word documents while they're open. Live editing, tracked changes, per-action undo, comments, and 129 tools for complete Word document control.",
+  "description": "The only MCP server that edits Word documents while they're open. Live editing, tracked changes, per-action undo, comments, and 130 tools for complete Word document control.",
   "author": {
     "name": "Yüce Karapazar",
     "url": "https://github.com/ykarapazar"

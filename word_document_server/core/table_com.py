@@ -78,7 +78,7 @@ def add_column(table, before_col=None, header=None, cells=None):
             r = start_row + i
             if r > table.Rows.Count:
                 break
-            table.Cell(r, new_col).Range.Text = str(val)
+            table.Cell(r, new_col).Range.Text = "" if val is None else str(val)
 
     return {"new_col": new_col, "total_cols": table.Columns.Count}
 
@@ -121,7 +121,7 @@ def add_row(table, before_row=None, cells=None):
             c = i + 1
             if c > table.Columns.Count:
                 break
-            table.Cell(new_row, c).Range.Text = str(val)
+            table.Cell(new_row, c).Range.Text = "" if val is None else str(val)
 
     return {"new_row": new_row, "total_rows": table.Rows.Count}
 
@@ -196,11 +196,22 @@ def set_range(table, data, start_row=1, start_col=1, accept_revisions=False):
     Returns:
         dict with cells_updated count, start position, and data dimensions.
     """
+    if not data:
+        return {
+            "cells_updated": 0,
+            "start": [start_row, start_col],
+            "data_rows": 0,
+            "data_cols": 0,
+        }
     updated = []
     for ri, row_data in enumerate(data):
         r = start_row + ri
         if r > table.Rows.Count:
             break
+        if row_data is None:
+            continue
+        if not isinstance(row_data, (list, tuple)):
+            row_data = [row_data]
         for ci, val in enumerate(row_data):
             c = start_col + ci
             if c > table.Columns.Count:
@@ -218,7 +229,7 @@ def set_range(table, data, start_row=1, start_col=1, accept_revisions=False):
         "cells_updated": len(updated),
         "start": [start_row, start_col],
         "data_rows": len(data),
-        "data_cols": max((len(r) for r in data), default=0),
+        "data_cols": max((len(r) if isinstance(r, (list, tuple)) else 1 for r in data if r is not None), default=0),
     }
 
 

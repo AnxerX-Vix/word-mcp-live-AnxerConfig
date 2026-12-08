@@ -4,6 +4,8 @@ import json
 import os
 import sys
 
+from typing import Optional
+
 from word_document_server.core.word_com import describe_error
 
 _MAC_AVAILABLE = sys.platform == 'darwin'
@@ -66,12 +68,17 @@ def _capture_window_to_png(hwnd: int) -> bytes:
     return buf.getvalue()
 
 
-async def word_screen_capture(filename: str = None, output_path: str = None) -> str:
+async def word_screen_capture(
+    filename: Optional[str] = None,
+    output_path: Optional[str] = None,
+    page: Optional[int] = None,
+) -> str:
     """Capture a screenshot of a Word document window.
 
     Args:
         filename: Document name to capture (None = active document).
         output_path: Where to save PNG. If omitted, saves to temp dir.
+        page: Optional 1-based page number to navigate to before capturing (Windows).
 
     Returns:
         JSON with path, dimensions, and document name.
@@ -83,6 +90,9 @@ async def word_screen_capture(filename: str = None, output_path: str = None) -> 
     if sys.platform != "win32":
         return json.dumps({"error": "Screen capture is only available on Windows"})
 
+    if page is not None and int(page) < 1:
+        return json.dumps({"error": f"page must be >= 1, got {page}"})
+
     try:
         from word_document_server.core.word_com import get_word_app, find_document
 
@@ -91,6 +101,12 @@ async def word_screen_capture(filename: str = None, output_path: str = None) -> 
 
         # Activate the document's window so it's visible
         doc.ActiveWindow.Activate()
+        if page is not None:
+            app.Selection.GoTo(What=1, Which=1, Count=int(page))  # wdGoToPage, wdGoToAbsolute
+            try:
+                doc.ActiveWindow.ScrollIntoView(app.Selection.Range, True)
+            except Exception:
+                pass
         hwnd = int(doc.ActiveWindow.Hwnd)
 
         if not hwnd:
@@ -114,15 +130,16 @@ async def word_screen_capture(filename: str = None, output_path: str = None) -> 
 
         img = Image.open(io.BytesIO(png_bytes))
 
-        return json.dumps(
-            {
-                "success": True,
-                "path": output_path,
-                "width": img.width,
-                "height": img.height,
-                "document": doc.Name,
-            }
-        )
+        payload = {
+            "success": True,
+            "path": output_path,
+            "width": img.width,
+            "height": img.height,
+            "document": doc.Name,
+        }
+        if page is not None:
+            payload["page"] = int(page)
+        return json.dumps(payload)
 
     except Exception as e:
         return json.dumps({"error": describe_error(e)})

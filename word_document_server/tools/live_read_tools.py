@@ -370,7 +370,7 @@ def _compact_item(info: dict, fields: Optional[List[str]] = None, omit_defaults:
 
 
 async def word_live_get_paragraph_format(
-    filename: str = None,
+    filename: Optional[str] = None,
     start_paragraph: int = None,
     end_paragraph: int = None,
     include_runs: bool = False,
@@ -378,6 +378,8 @@ async def word_live_get_paragraph_format(
     omit_defaults: bool = False,
     text_preview_chars: Optional[int] = None,
     include_table_info: bool = False,
+    exclude_tables: bool = False,
+    styles: Optional[List[str]] = None,
 ) -> str:
     """[Requires Word open — Windows or macOS] Inspect paragraph formatting properties for diagnostics.
 
@@ -386,7 +388,8 @@ async def word_live_get_paragraph_format(
     broken list formatting, wrong styles, or inconsistent fonts.
 
     Supports token-efficient filtering via `fields`, `omit_defaults=True` (omits None, False,
-    0, 0.0, "", [], and style=="Normal" unless listed in `fields`), and `text_preview_chars`.
+    0, 0.0, "", [], and style=="Normal" unless listed in `fields`), `text_preview_chars`,
+    `exclude_tables=True` (skip table paragraphs), and `styles` (filter to matching style names).
     Includes ruler properties (`left_indent_pt`, `first_line_indent_pt`, custom `tab_stops`),
     accurate list numbering styles (`list_type`), and table cell metadata (`in_table`,
     `table_index`, `row`, `col`, `is_row_end_mark`) when `include_table_info=True` or
@@ -401,6 +404,8 @@ async def word_live_get_paragraph_format(
         omit_defaults: If True, omit default/empty values to shrink JSON payload.
         text_preview_chars: Max characters for text_preview (default 80).
         include_table_info: Include table/cell location metadata (auto-enabled on \\u0007).
+        exclude_tables: If True, skip paragraphs located inside Word tables (Windows).
+        styles: Optional list of style names to include, case-insensitive (e.g. ["Heading 1", "Heading 2"]) (Windows).
 
     Returns:
         JSON with formatting details per paragraph.
@@ -445,6 +450,7 @@ async def word_live_get_paragraph_format(
                     if tf not in eff_fields:
                         eff_fields.append(tf)
         preview_limit = 80 if text_preview_chars is None else max(0, int(text_preview_chars))
+        style_filter = {s.lower() for s in styles if s} if styles is not None else None
         table_starts = None
         # One span instead of doc.Paragraphs(i) per index (each is O(i) in Word).
         span = doc.Range(doc.Paragraphs(start_paragraph).Range.Start,
@@ -454,6 +460,19 @@ async def word_live_get_paragraph_format(
             fmt = para.Format
             raw_text = rng.Text
             has_cell_mark = "\u0007" in raw_text
+            if exclude_tables:
+                in_tbl = has_cell_mark
+                if not in_tbl:
+                    try:
+                        info_val = rng.Information(12)  # wdWithInTable
+                        in_tbl = (info_val is True or info_val == -1)
+                    except Exception:
+                        pass
+                if in_tbl:
+                    continue
+            style_str = str(rng.Style) if rng.Style else ""
+            if style_filter is not None and style_str.lower() not in style_filter:
+                continue
             text = raw_text.rstrip("\r\x07")
             if preview_limit == 0:
                 preview = ""
@@ -465,7 +484,7 @@ async def word_live_get_paragraph_format(
                 "text_preview": preview,
                 "char_start": rng.Start,
                 "char_end": rng.End,
-                "style": str(rng.Style) if rng.Style else "",
+                "style": style_str,
                 "font_name": str(rng.Font.Name) if rng.Font.Name else "",
                 "font_size": rng.Font.Size if rng.Font.Size else None,
                 "bold": bool(rng.Font.Bold) if rng.Font.Bold != 9999999 else "mixed",
@@ -694,13 +713,14 @@ async def word_live_get_info(filename: str = None) -> str:
 
 
 async def word_live_find_text(
-    filename: str = None,
-    search_text: str = "",
+    filename: Optional[str] = None,
+    search_text: Optional[str] = None,
     match_case: bool = False,
     whole_word: bool = False,
     use_wildcards: bool = False,
     context_chars: int = 60,
     max_results: int = 50,
+    find_text: Optional[str] = None,
 ) -> str:
     """Find text in an open Word document.
 
@@ -716,27 +736,30 @@ async def word_live_find_text(
         use_wildcards: Enable Word wildcards and special characters (^m, ^t, ^p, ^s, etc.).
         context_chars: Characters of context before/after each match (default 60).
         max_results: Maximum number of matches to return.
+        find_text: Optional alias for `search_text`.
 
     Returns:
         JSON with list of matches (position, context).
     """
+    query = search_text if search_text is not None else (find_text or "")
+
     # Same control-byte hazard as replace_text: \x07 and other control
     # bytes corrupt Word's Find engine. Reject before issuing Find.Execute.
     # Runs before the platform branch so macOS is guarded too.
     from word_document_server.utils.text_safety import reject_control_chars
     try:
-        reject_control_chars("search_text", search_text)
+        reject_control_chars("search_text", query)
     except ValueError as e:
         return json.dumps({"error": str(e)})
 
     if _MAC_AVAILABLE:
         from word_document_server.core.word_mac import mac_find_text
-        return mac_find_text(filename=filename, search_text=search_text, match_case=match_case, whole_word=whole_word, use_wildcards=use_wildcards, context_chars=context_chars, max_results=max_results)
+        return mac_find_text(filename=filename, search_text=query, match_case=match_case, whole_word=whole_word, use_wildcards=use_wildcards, context_chars=context_chars, max_results=max_results)
 
     if sys.platform != "win32":
         return json.dumps({"error": "Live tools are only available on Windows"})
 
-    if not search_text:
+    if not query:
         return json.dumps({"error": "search_text is required"})
 
     try:
@@ -764,7 +787,7 @@ async def word_live_find_text(
         while len(matches) < max_results:
             try:
                 found = search_rng.Find.Execute(
-                    FindText=search_text,
+                    FindText=query,
                     MatchCase=match_case,
                     MatchWholeWord=whole_word if not use_wildcards else False,
                     MatchWildcards=use_wildcards,
@@ -816,7 +839,7 @@ async def word_live_find_text(
         result = {
             "success": True,
             "document": _safe_attr(doc, "Name", "<unknown>"),
-            "search_text": search_text,
+            "search_text": query,
             "match_count": len(matches),
             "matches": matches,
         }
