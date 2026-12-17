@@ -4214,8 +4214,6 @@ async def word_live_manage_style(
                         lv.NumberFormat = f"{number_prefix or ''}{num_tokens}"
                         lv.NumberStyle = 0  # wdListNumberStyleArabic
                         lv.StartAt = 1
-                        lv.LinkedStyle = style.NameLocal
-                        style.LinkToListTemplate(ListTemplate=lt, ListLevelNumber=level)
                     else:
                         try:
                             lt = getattr(style, "ListTemplate", None)
@@ -4238,16 +4236,46 @@ async def word_live_manage_style(
                             )
 
                     if lv is not None:
+                        raw_tc = getattr(lv, "TrailingCharacter", None)
+                        raw_np = getattr(lv, "NumberPosition", None)
+                        raw_tp = getattr(lv, "TextPosition", None)
+                        cur_trailing = raw_tc if isinstance(raw_tc, int) and not isinstance(raw_tc, bool) else 0
+                        cur_num_pt = float(raw_np) if isinstance(raw_np, (int, float)) and not isinstance(raw_np, bool) else 0.0
+                        cur_text_pt = float(raw_tp) if isinstance(raw_tp, (int, float)) and not isinstance(raw_tp, bool) else 0.0
+
+                        eff_trailing = trailing_val if trailing_val is not None else cur_trailing
+                        eff_num_pt = float(number_position_cm) * _PT_PER_CM if number_position_cm is not None else cur_num_pt
+                        eff_text_pt = float(text_position_cm) * _PT_PER_CM if text_position_cm is not None else cur_text_pt
+                        eff_tab_pt = 0.0 if eff_trailing in (1, 2) else eff_text_pt
+
                         if trailing_val is not None:
                             lv.TrailingCharacter = trailing_val
                         if number_position_cm is not None:
-                            lv.NumberPosition = float(number_position_cm) * _PT_PER_CM
+                            lv.NumberPosition = eff_num_pt
                         if text_position_cm is not None:
-                            tp_pt = float(text_position_cm) * _PT_PER_CM
-                            lv.TextPosition = tp_pt
-                            lv.TabPosition = 0 if trailing_val in (1, 2) else tp_pt
-                        elif trailing_val in (1, 2):
-                            lv.TabPosition = 0
+                            lv.TextPosition = eff_text_pt
+                        if text_position_cm is not None or trailing_val is not None:
+                            lv.TabPosition = eff_tab_pt
+
+                        # Word COM only propagates ListLevel geometry (indents & list tab stop) to a linked
+                        # style and its paragraphs once LinkedStyle/LinkToListTemplate are committed, and
+                        # ParagraphFormat indents must stay synced so style & JSON readback match.
+                        saved_outline = getattr(pf, "OutlineLevel", None)
+                        saved_pbb = getattr(pf, "PageBreakBefore", None)
+                        lv.LinkedStyle = style.NameLocal
+                        style.LinkToListTemplate(ListTemplate=lt, ListLevelNumber=level)
+                        if isinstance(saved_outline, int) and not isinstance(saved_outline, bool) and 1 <= saved_outline <= 10:
+                            pf.OutlineLevel = saved_outline
+                        if isinstance(saved_pbb, (bool, int)):
+                            pf.PageBreakBefore = saved_pbb
+                        if left_indent is not None:
+                            pf.LeftIndent = float(left_indent)
+                        elif number_position_cm is not None or text_position_cm is not None:
+                            pf.LeftIndent = eff_text_pt
+                        if first_line_indent is not None:
+                            pf.FirstLineIndent = float(first_line_indent)
+                        elif number_position_cm is not None or text_position_cm is not None:
+                            pf.FirstLineIndent = eff_num_pt - eff_text_pt
             return warnings
 
         if act == "create":

@@ -2153,23 +2153,40 @@ class TestLiveAcademicTools(unittest.TestCase):
 
     def test_v23_manage_style_existing_list_template_and_unnumbered_warning(self):
         app, doc = self._mock_com()
-        lv2 = MagicMock()
-        lt_existing = MagicMock()
-        lt_existing.ListLevels.return_value = lv2
+        pt_cm = 72.0 / 2.54
 
-        s_h2 = MagicMock()
-        s_h2.NameLocal = "Heading 2"
-        s_h2.BuiltIn = True
-        s_h2.Type = 1
-        s_h2.ListTemplate = lt_existing
-        s_h2.ListLevelNumber = 2
-        s_h2.Font = SimpleNamespace(Name="Times New Roman", Size=12.0, Bold=True, Italic=False, Underline=0, Color=0)
-        s_h2.ParagraphFormat = SimpleNamespace(
-            Alignment=0, LineSpacingRule=0, LineSpacing=12.0,
-            SpaceBefore=0.0, SpaceAfter=0.0, FirstLineIndent=0.0,
-            LeftIndent=0.0, KeepWithNext=False, KeepTogether=False,
-            OutlineLevel=2, TabStops=MagicMock(),
-        )
+        lv1 = SimpleNamespace(TrailingCharacter=0, NumberPosition=0.0, TextPosition=28.0, TabPosition=28.0, LinkedStyle="")
+        lv2 = SimpleNamespace(TrailingCharacter=0, NumberPosition=0.0, TextPosition=28.0, TabPosition=28.0, LinkedStyle="")
+        lt_existing = MagicMock()
+        lt_existing.ListLevels.side_effect = lambda lvl: lv1 if lvl == 1 else lv2
+
+        def _make_heading_style(name, level, outline, pbb):
+            s = MagicMock()
+            s.NameLocal = name
+            s.BuiltIn = True
+            s.Type = 1
+            s.ListTemplate = lt_existing
+            s.ListLevelNumber = level
+            s.Font = SimpleNamespace(Name="Times New Roman", Size=12.0, Bold=True, Italic=False, Underline=0, Color=0)
+            s.ParagraphFormat = SimpleNamespace(
+                Alignment=0, LineSpacingRule=0, LineSpacing=12.0,
+                SpaceBefore=0.0, SpaceAfter=0.0, FirstLineIndent=-28.0,
+                LeftIndent=28.0, KeepWithNext=True, KeepTogether=False,
+                OutlineLevel=outline, PageBreakBefore=pbb, TabStops=MagicMock(),
+            )
+
+            # Simulate Word COM resetting style ParagraphFormat when LinkToListTemplate runs
+            def _relink(ListTemplate=None, ListLevelNumber=None):
+                s.ParagraphFormat.OutlineLevel = 10
+                s.ParagraphFormat.PageBreakBefore = False
+                s.ParagraphFormat.LeftIndent = 28.0
+                s.ParagraphFormat.FirstLineIndent = -28.0
+
+            s.LinkToListTemplate.side_effect = _relink
+            return s
+
+        s_h1 = _make_heading_style("Heading 1", 1, outline=1, pbb=True)
+        s_h2 = _make_heading_style("Heading 2", 2, outline=2, pbb=False)
 
         s_body = MagicMock()
         s_body.NameLocal = "BodyPlain"
@@ -2179,21 +2196,46 @@ class TestLiveAcademicTools(unittest.TestCase):
         s_body.Font = SimpleNamespace(Name="Calibri", Size=11.0, Bold=False, Italic=False, Underline=0, Color=0)
         s_body.ParagraphFormat = SimpleNamespace(
             Alignment=0, LineSpacingRule=0, LineSpacing=12.0,
-            SpaceBefore=0.0, SpaceAfter=0.0, FirstLineIndent=0.0,
-            LeftIndent=0.0, KeepWithNext=False, KeepTogether=False,
+            SpaceBefore=0.0, SpaceAfter=0.0, FirstLineIndent=14.0,
+            LeftIndent=7.0, KeepWithNext=False, KeepTogether=False,
             OutlineLevel=10, TabStops=MagicMock(),
         )
-        doc.Styles.side_effect = lambda name: s_h2 if name == "Heading 2" else s_body
+        style_map = {"Heading 1": s_h1, "Heading 2": s_h2, "BodyPlain": s_body}
+        doc.Styles.side_effect = lambda name: style_map[name]
 
         with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
              patch("word_document_server.core.word_com.find_document", return_value=doc), \
              patch("word_document_server.core.word_com.undo_record"):
+            r_h1_a = _call_tool(live_tools.word_live_manage_style(
+                action="update",
+                style_name="Heading 1",
+                number_position_cm=0,
+                text_position_cm=1.27,
+                trailing_character="tab",
+            ))
+            r_h1_b = _call_tool(live_tools.word_live_manage_style(
+                action="update",
+                style_name="Heading 1",
+                number_position_cm=0,
+                text_position_cm=2.5,
+                trailing_character="tab",
+            ))
             r_h2 = _call_tool(live_tools.word_live_manage_style(
                 action="update",
                 style_name="Heading 2",
+                number_position_cm=0,
+                text_position_cm=1.0,
                 trailing_character="none",
-                number_position_cm=0.5,
-                text_position_cm=1.25,
+            ))
+            self.assertEqual(lv2.TrailingCharacter, 2)
+            self.assertEqual(lv2.TabPosition, 0)
+            # Partial update on Heading 2: re-set non-zero NumberPosition + tab, then pass ONLY text_position_cm
+            lv2.NumberPosition = 0.5 * pt_cm
+            lv2.TrailingCharacter = 0
+            r_h2_partial = _call_tool(live_tools.word_live_manage_style(
+                action="update",
+                style_name="Heading 2",
+                text_position_cm=1.27,
             ))
             r_plain = _call_tool(live_tools.word_live_manage_style(
                 action="update",
@@ -2202,19 +2244,41 @@ class TestLiveAcademicTools(unittest.TestCase):
                 number_position_cm=0.5,
             ))
 
+        self.assertTrue(r_h1_a.get("success"), r_h1_a)
+        self.assertAlmostEqual(r_h1_a["style"]["paragraph"]["left_indent"], 1.27 * pt_cm, places=2)
+        self.assertAlmostEqual(r_h1_a["style"]["paragraph"]["first_line_indent"], -1.27 * pt_cm, places=2)
+        self.assertTrue(r_h1_b.get("success"), r_h1_b)
+        self.assertNotIn("warnings", r_h1_b)
+        self.assertEqual(lv1.TrailingCharacter, 0)
+        self.assertEqual(lv1.NumberPosition, 0.0)
+        self.assertAlmostEqual(lv1.TextPosition, 2.5 * pt_cm, places=2)
+        self.assertAlmostEqual(lv1.TabPosition, 2.5 * pt_cm, places=2)
+        self.assertEqual(lv1.LinkedStyle, "Heading 1")
+        s_h1.LinkToListTemplate.assert_called_with(ListTemplate=lt_existing, ListLevelNumber=1)
+        self.assertAlmostEqual(s_h1.ParagraphFormat.LeftIndent, 2.5 * pt_cm, places=2)
+        self.assertAlmostEqual(s_h1.ParagraphFormat.FirstLineIndent, -2.5 * pt_cm, places=2)
+        self.assertEqual(s_h1.ParagraphFormat.OutlineLevel, 1)
+        self.assertTrue(s_h1.ParagraphFormat.PageBreakBefore)
+
         self.assertTrue(r_h2.get("success"), r_h2)
-        self.assertNotIn("warnings", r_h2)
-        lt_existing.ListLevels.assert_called_once_with(2)
-        self.assertEqual(lv2.TrailingCharacter, 2)
-        pt_cm = 72.0 / 2.54
+        self.assertAlmostEqual(r_h2["style"]["paragraph"]["left_indent"], 1.0 * pt_cm, places=2)
+        self.assertAlmostEqual(r_h2["style"]["paragraph"]["first_line_indent"], -1.0 * pt_cm, places=2)
+        s_h2.LinkToListTemplate.assert_called_with(ListTemplate=lt_existing, ListLevelNumber=2)
+
+        self.assertTrue(r_h2_partial.get("success"), r_h2_partial)
         self.assertAlmostEqual(lv2.NumberPosition, 0.5 * pt_cm, places=2)
-        self.assertAlmostEqual(lv2.TextPosition, 1.25 * pt_cm, places=2)
-        self.assertEqual(lv2.TabPosition, 0)
+        self.assertAlmostEqual(lv2.TextPosition, 1.27 * pt_cm, places=2)
+        self.assertAlmostEqual(lv2.TabPosition, 1.27 * pt_cm, places=2)
+        self.assertAlmostEqual(s_h2.ParagraphFormat.LeftIndent, 1.27 * pt_cm, places=2)
+        self.assertAlmostEqual(s_h2.ParagraphFormat.FirstLineIndent, (0.5 - 1.27) * pt_cm, places=2)
 
         self.assertTrue(r_plain.get("success"), r_plain)
         self.assertIn("warnings", r_plain)
         self.assertIn("ListTemplate", r_plain["warnings"][0])
         self.assertIn("trailing_character", r_plain["warnings"][0])
+        s_body.LinkToListTemplate.assert_not_called()
+        self.assertEqual(s_body.ParagraphFormat.LeftIndent, 7.0)
+        self.assertEqual(s_body.ParagraphFormat.FirstLineIndent, 14.0)
 
 
 if __name__ == "__main__":
