@@ -1000,21 +1000,27 @@ def _register_all_tools():
         filename: Optional[str] = None,
         output_path: Optional[str] = None,
         page: Optional[int] = None,
+        pages: Optional[List[int]] = None,
     ):
-        """[Requires Word open — Windows or macOS] Capture a screenshot of an open Word document window.
+        """[Requires Word open — Windows or macOS] Capture one or more screenshots of an open Word document window.
 
-        On Windows, when `page` is specified (1-based), navigates the active selection to that page
-        and scrolls it into view before capturing the PNG image.
+        On Windows, captures are serialized with a module-level lock so concurrent calls do not
+        collide on `Selection.GoTo` navigation, and a short repaint delay runs after jumping to
+        each requested page. Use `page` for a single page or `pages` to capture multiple pages
+        sequentially in one tool call (saving per-page PNG files with `_p{n}` suffixes).
 
         Args:
             filename: Document name or path (None = active document).
-            output_path: Destination PNG file path (defaults to a temporary file if omitted).
+            output_path: Destination PNG path (or directory when `pages` is used). If omitted,
+                files are saved in the system temporary `word_mcp_captures` folder.
             page: Optional 1-based page number to navigate to before capturing (Windows only).
+            pages: Optional list of 1-based page numbers to capture sequentially (Windows only).
 
         Returns:
-            JSON string with saved image path, pixel dimensions, document name, and optional page.
+            JSON string with saved image path, dimensions, and document name (or a `captures`
+            list of per-page results when `pages` is specified).
         """
-        return screen_capture_tools.word_screen_capture(filename, output_path, page)
+        return screen_capture_tools.word_screen_capture(filename, output_path, page, pages)
 
     @mcp.tool(
         annotations=ToolAnnotations(
@@ -2001,13 +2007,15 @@ def _register_all_tools():
                 if False, unlinks list numbering.
             number_prefix: Optional numbering prefix (e.g., "BAB " on "Heading 1").
             outline_level: Paragraph outline level: 1-9 (Heading levels) or "body_text" (10).
-            trailing_character: List level trailing character: "tab", "space", or "none".
+            trailing_character: List level trailing character: "tab", "space", or "none". Updates
+                existing linked list templates even when `enable_numbering` is omitted; returns a
+                `warnings` list if the style is not linked to any list template.
             number_position_cm: List number position in centimeters.
             text_position_cm: List text indent position in centimeters.
             tab_stops: Optional list of tab stop dicts (`{"position_cm"|"position_pt": float, "alignment": str, "leader": str}`).
 
         Returns:
-            JSON string with style list, style details, or operation result.
+            JSON string with style list, style details, operation result, and optional `warnings`.
         """
         return live_tools.word_live_manage_style(
             filename, action, style_name, style_type, base_style,
@@ -2494,9 +2502,12 @@ def _register_all_tools():
 
         Paragraphs are 1-indexed. Supports single-range mode and Windows batch mode via `operations`,
         executing multiple updates in one undoable Word record while disabling `app.ScreenUpdating`.
-        When `0 < line_spacing <= 5.0` and `line_spacing_rule` is omitted or `"multiple"`, the value
-        is automatically converted to points as a line multiplier (`line_spacing * 12.0`, e.g., `1.5` -> `18.0` pt);
-        values `> 5.0` or explicit `"exactly"`/`"at_least"` rules are applied directly in points.
+        When `line_spacing_rule` is `"single"`, `"1.5"`/`"1.5_lines"`, or `"double"`, only
+        `LineSpacingRule` is applied and numeric `line_spacing` is ignored so Word never collapses
+        lines to `1.0 pt`. Otherwise, when `0 < line_spacing <= 5.0` and `line_spacing_rule` is
+        omitted or `"multiple"`, the value is automatically converted to points as a line multiplier
+        (`line_spacing * 12.0`, e.g., `1.5` -> `18.0` pt); values `> 5.0` or explicit `"exactly"` /
+        `"at_least"` rules are applied directly in points.
 
         Args:
             filename: Document name or path (None = active document).
@@ -2506,7 +2517,7 @@ def _register_all_tools():
             space_before_pt: Space before paragraph in points.
             space_after_pt: Space after paragraph in points.
             line_spacing: Line multiplier (<= 5.0 for multiple/auto) or value in points (> 5.0 / exact / at_least).
-            line_spacing_rule: "single", "1.5_lines", "double", "at_least", "exactly", or "multiple".
+            line_spacing_rule: "single", "1.5" / "1.5_lines", "double", "at_least", "exactly", or "multiple".
             keep_with_next: Keep paragraph on the same page as the following paragraph.
             keep_together: Keep all lines of the paragraph on the same page.
             alignment: Paragraph alignment: "left", "center", "right", or "justify".

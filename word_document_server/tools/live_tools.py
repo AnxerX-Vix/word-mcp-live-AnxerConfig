@@ -4123,7 +4123,8 @@ async def word_live_manage_style(
                 "style": _serialize_style(style),
             }, ensure_ascii=False)
 
-        def _apply_style_props(style) -> None:
+        def _apply_style_props(style) -> List[str]:
+            warnings: List[str] = []
             if base_style is not None:
                 style.BaseStyle = base_style
             if next_paragraph_style is not None and getattr(style, "Type", 1) == 1:
@@ -4182,10 +4183,24 @@ async def word_live_manage_style(
                 has_lv_layout = any(x is not None for x in (trailing_val, number_position_cm, text_position_cm))
                 if enable_numbering is False:
                     style.LinkToListTemplate(ListTemplate=None)
+                    if has_lv_layout:
+                        warnings.append(
+                            "List layout parameters (trailing_character, number_position_cm, text_position_cm) "
+                            "were ignored because numbering was disabled (enable_numbering=False)."
+                        )
                 elif enable_numbering is True or number_prefix is not None or has_lv_layout:
-                    m = re.search(r"(\d+)\s*$", style.NameLocal)
-                    level = max(1, min(9, int(m.group(1)))) if m else 1
+                    try:
+                        raw_lvl = getattr(style, "ListLevelNumber", None)
+                    except Exception:
+                        raw_lvl = None
+                    if isinstance(raw_lvl, int) and 1 <= raw_lvl <= 9:
+                        level = raw_lvl
+                    else:
+                        m = re.search(r"(\d+)\s*$", style.NameLocal)
+                        level = max(1, min(9, int(m.group(1)))) if m else 1
+
                     lt = None
+                    lv = None
                     if enable_numbering is True or number_prefix is not None:
                         if level > 1:
                             try:
@@ -4202,8 +4217,26 @@ async def word_live_manage_style(
                         lv.LinkedStyle = style.NameLocal
                         style.LinkToListTemplate(ListTemplate=lt, ListLevelNumber=level)
                     else:
-                        lt = getattr(style, "ListTemplate", None)
-                        lv = lt.ListLevels(level) if lt is not None else None
+                        try:
+                            lt = getattr(style, "ListTemplate", None)
+                        except Exception:
+                            lt = None
+                        if lt is not None:
+                            lv = lt.ListLevels(level)
+                        else:
+                            ignored = [
+                                name for name, val in (
+                                    ("trailing_character", trailing_character),
+                                    ("number_position_cm", number_position_cm),
+                                    ("text_position_cm", text_position_cm),
+                                )
+                                if val is not None
+                            ]
+                            warnings.append(
+                                f"Style '{style.NameLocal}' has no active ListTemplate; "
+                                f"ignored {', '.join(ignored)}. Pass enable_numbering=True to enable list numbering."
+                            )
+
                     if lv is not None:
                         if trailing_val is not None:
                             lv.TrailingCharacter = trailing_val
@@ -4215,6 +4248,7 @@ async def word_live_manage_style(
                             lv.TabPosition = 0 if trailing_val in (1, 2) else tp_pt
                         elif trailing_val in (1, 2):
                             lv.TabPosition = 0
+            return warnings
 
         if act == "create":
             exists = False
@@ -4227,13 +4261,16 @@ async def word_live_manage_style(
                 return json.dumps({"error": f"Style '{style_name}' already exists. Use action='update'."})
             with undo_record(app, f"MCP: Create Style {style_name}", doc):
                 style = doc.Styles.Add(Name=style_name, Type=stype_map[stype_lower])
-                _apply_style_props(style)
-            return json.dumps({
+                warnings = _apply_style_props(style)
+            res = {
                 "success": True,
                 "document": doc.Name,
                 "action": "create",
                 "style": _serialize_style(style),
-            }, ensure_ascii=False)
+            }
+            if warnings:
+                res["warnings"] = warnings
+            return json.dumps(res, ensure_ascii=False)
 
         if act == "update":
             try:
@@ -4241,13 +4278,16 @@ async def word_live_manage_style(
             except Exception:
                 return json.dumps({"error": f"Style '{style_name}' not found"})
             with undo_record(app, f"MCP: Update Style {style_name}", doc):
-                _apply_style_props(style)
-            return json.dumps({
+                warnings = _apply_style_props(style)
+            res = {
                 "success": True,
                 "document": doc.Name,
                 "action": "update",
                 "style": _serialize_style(style),
-            }, ensure_ascii=False)
+            }
+            if warnings:
+                res["warnings"] = warnings
+            return json.dumps(res, ensure_ascii=False)
 
         # act == "delete"
         try:

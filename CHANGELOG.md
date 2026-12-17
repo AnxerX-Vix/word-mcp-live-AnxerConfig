@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-17
+
+### Fixed
+- **`word_live_set_paragraph_spacing` preset line-spacing collapse:** Passing `line_spacing=1` together with `line_spacing_rule="single"` (or `"1.5"`/`"1.5_lines"`/`"double"`) no longer assigns `ParagraphFormat.LineSpacing = 1`, which previously caused Microsoft Word to override `LineSpacingRule` to `1.0 pt` exact spacing. Both single-call and batch `operations` paths now apply only `LineSpacingRule` for preset rules, reserving the `0 < line_spacing <= 5.0` -> `* 12.0 pt` multiplier for `"multiple"` or omitted rule.
+- **`word_screen_capture` concurrency and UI repaint timing:** Serialized `word_screen_capture` execution behind a module-level `threading.Lock` (`_CAPTURE_LOCK`) with `ScreenRefresh()` and a short repaint delay after `Selection.GoTo` so parallel capture requests do not overwrite window page navigation.
+- **`word_live_list_open` & `find_document` COM collection fallback:** Added `collect_open_documents(app)` to fall back to direct `app.Documents` iteration and `app.ActiveDocument` (deduplicated by normalized path/name) when `app.Documents(1)` raises a COM collection lookup exception under `/Automation -Embedding` or Compatibility Mode.
+- **`word_live_manage_style` list-level updates without `enable_numbering=True`:** Updating `trailing_character`, `number_position_cm`, or `text_position_cm` on an already-numbered style (such as `Heading 1`/`Heading 2`) now updates the active `ListTemplate`/`ListLevel` directly (including `TabPosition = 0` for `"none"`/`"space"`), and returns an explicit `warnings` list instead of silently ignoring those parameters on unnumbered styles.
+
+### Added
+- **`word_screen_capture(pages=[...])`:** Added optional `pages: Optional[List[int]]` parameter to capture multiple pages sequentially inside a single lock acquisition, saving per-page PNG files with `_p{n}` suffixes and maintaining full compatibility with `page: Optional[int]`.
+
 ## [1.6.22] - 2026-11-10
 
 ### Fixed

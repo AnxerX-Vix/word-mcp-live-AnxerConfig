@@ -109,6 +109,73 @@ def _find_word_with_docs():
     return None
 
 
+def collect_open_documents(app):
+    """Collect open Document COM objects defensively across broken COM proxies.
+
+    In multi-process Word (/Automation -Embedding) or Compatibility Mode,
+    ``app.Documents(i)`` can raise a COM exception even while ``app.ActiveDocument``
+    or direct collection iteration works. Returns ``(docs, count, count_err,
+    index_errors, active_doc)``.
+    """
+    active_doc = None
+    try:
+        active_doc = app.ActiveDocument
+    except Exception:
+        active_doc = None
+
+    count = 0
+    count_err = None
+    try:
+        count = int(app.Documents.Count)
+    except Exception as e:
+        count_err = e
+
+    docs = []
+    seen_keys = set()
+
+    def _add_doc(doc_obj):
+        if doc_obj is None:
+            return
+        key = None
+        try:
+            full = getattr(doc_obj, "FullName", None)
+            if isinstance(full, str) and full:
+                key = ("full", unicodedata.normalize("NFC", full).lower())
+        except Exception:
+            pass
+        if key is None:
+            try:
+                name = getattr(doc_obj, "Name", None)
+                if isinstance(name, str) and name:
+                    key = ("name", unicodedata.normalize("NFC", name).lower())
+            except Exception:
+                pass
+        if key is None:
+            key = ("id", id(doc_obj))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            docs.append(doc_obj)
+
+    index_errors = []
+    for i in range(1, count + 1):
+        try:
+            _add_doc(app.Documents(i))
+        except Exception as e:
+            index_errors.append((i, e))
+
+    if index_errors or count_err is not None or len(docs) < count:
+        try:
+            for d in app.Documents:
+                _add_doc(d)
+        except Exception:
+            pass
+
+    if active_doc is not None:
+        _add_doc(active_doc)
+
+    return docs, count, count_err, index_errors, active_doc
+
+
 def find_document(app, filename: str = None):
     """Find an open document by filename.
 
@@ -125,10 +192,17 @@ def find_document(app, filename: str = None):
     Raises:
         ValueError: If the document is not found or no documents are open.
     """
-    if app.Documents.Count == 0:
+    docs, count, count_err, _, active_doc = collect_open_documents(app)
+    if count == 0 and not docs:
+        if count_err is not None:
+            raise count_err
         raise ValueError("No documents are open in Word")
 
     if not filename:
+        if active_doc is not None:
+            return active_doc
+        if docs:
+            return docs[0]
         return app.ActiveDocument
 
     target_basename = unicodedata.normalize('NFC', os.path.basename(filename)).lower()
@@ -137,14 +211,21 @@ def find_document(app, filename: str = None):
         if os.path.isabs(filename) else None
     )
 
-    docs = [app.Documents(i) for i in range(1, app.Documents.Count + 1)]
     if target_fullpath:
         for doc in docs:
-            if unicodedata.normalize('NFC', os.path.normpath(doc.FullName)).lower() == target_fullpath:
-                return doc
+            try:
+                if unicodedata.normalize('NFC', os.path.normpath(doc.FullName)).lower() == target_fullpath:
+                    return doc
+            except Exception:
+                continue
 
-    same_name = [doc for doc in docs
-                 if unicodedata.normalize('NFC', doc.Name).lower() == target_basename]
+    same_name = []
+    for doc in docs:
+        try:
+            if unicodedata.normalize('NFC', doc.Name).lower() == target_basename:
+                same_name.append(doc)
+        except Exception:
+            continue
     if len(same_name) == 1:
         return same_name[0]
     if len(same_name) > 1:
@@ -154,7 +235,12 @@ def find_document(app, filename: str = None):
             "Pass the full path as filename to choose one."
         )
 
-    open_docs = [app.Documents(i).Name for i in range(1, app.Documents.Count + 1)]
+    open_docs = []
+    for doc in docs:
+        try:
+            open_docs.append(doc.Name)
+        except Exception:
+            open_docs.append("<unavailable>")
     raise ValueError(
         f"Document '{filename}' is not open in Word. "
         f"Open documents: {open_docs}"

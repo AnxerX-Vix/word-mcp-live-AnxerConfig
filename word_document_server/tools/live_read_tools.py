@@ -1876,40 +1876,27 @@ async def word_live_list_open() -> str:
         return json.dumps({"error": "Live tools are only available on Windows"})
 
     try:
-        from word_document_server.core.word_com import get_word_app
+        from word_document_server.core.word_com import collect_open_documents, get_word_app
 
         app = get_word_app()
+        docs, count, count_err, index_errors, active_doc = collect_open_documents(app)
 
-        # ActiveDocument access can throw on broken/proxy state — degrade gracefully.
-        try:
-            active_fullname = app.ActiveDocument.FullName if app.Documents.Count > 0 else None
-        except Exception:
-            active_fullname = None
+        if count_err is not None and not docs:
+            return format_error_json(count_err, context="word_live_list_open")
 
-        try:
-            count = app.Documents.Count
-        except Exception as e:
-            return json.dumps({
-                "error": f"could not enumerate Documents collection: {e}",
-                "documents": [],
-            })
+        if count > 0 and not docs and index_errors:
+            return format_error_json(index_errors[0][1], context="word_live_list_open")
+
+        active_fullname = None
+        if active_doc is not None:
+            try:
+                active_fullname = active_doc.FullName
+            except Exception:
+                active_fullname = None
 
         documents = []
-        for i in range(1, count + 1):
-            entry = {"index": i}
-            try:
-                doc = app.Documents(i)
-            except Exception as e:
-                entry.update({
-                    "name": "<unavailable>",
-                    "error": f"could not access Documents({i}): {e}",
-                })
-                documents.append(entry)
-                continue
-
-            # Defensive per-property access — one broken doc must not
-            # block reporting on healthy ones. Each failure is recorded
-            # under entry["errors"] but does not abort the loop.
+        for idx, doc in enumerate(docs, 1):
+            entry = {"index": idx}
             errors = []
 
             def _get(attr, transform=None):
@@ -1931,18 +1918,23 @@ async def word_live_list_open() -> str:
                 entry["pages"] = None
 
             entry["active"] = (
-                active_fullname is not None
-                and entry.get("full_path") == active_fullname
+                (active_doc is not None and doc is active_doc)
+                or (active_fullname is not None and entry.get("full_path") == active_fullname)
             )
             if errors:
                 entry["errors"] = errors
             documents.append(entry)
 
-        return json.dumps({
+        payload = {
             "success": True,
             "count": len(documents),
             "documents": documents,
-        }, ensure_ascii=False)
+        }
+        if index_errors and len(documents) < count:
+            payload["partial_errors"] = [
+                f"Documents({i}): {describe_error(err)}" for i, err in index_errors
+            ]
+        return json.dumps(payload, ensure_ascii=False)
 
     except Exception as e:
-        return json.dumps({"error": describe_error(e)})
+        return format_error_json(e, context="word_live_list_open")

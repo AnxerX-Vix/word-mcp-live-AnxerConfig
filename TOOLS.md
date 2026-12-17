@@ -209,7 +209,7 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 
 | Tool | Description |
 |------|-------------|
-| `word_live_list_open` | List all documents currently open in Word with name, path, pages, and saved status |
+| `word_live_list_open` | List all documents currently open in Word with defensive `ActiveDocument` fallback |
 | `word_live_get_text` | Get all text paragraph by paragraph |
 | `word_live_take_snapshot` | Store paragraph baseline for efficient change detection |
 | `word_live_get_diff` | Compare current document against snapshot — returns only changed paragraphs |
@@ -250,7 +250,7 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 | `word_live_add_page_numbers` | Add, configure (`number_style`, `restart_numbering`, `starting_number`), or remove page numbers |
 | `word_live_add_section_break` | Add section break |
 | `word_live_manage_sections` | List sections, insert breaks at paragraph/cursor, delete breaks, or keep only selected breaks |
-| `word_live_set_paragraph_spacing` | Set paragraph spacing (auto multiplier <=5.0), indentation (`cm`), tab stops, and batch operations |
+| `word_live_set_paragraph_spacing` | Set paragraph spacing (preset `"single"`/`"1.5"`/`"double"` safe, auto multiplier <=5.0), indentation (`cm`), tab stops, and batch operations |
 | `word_live_add_bookmark` | Add a named bookmark |
 | `word_live_add_watermark` | Add a text watermark |
 
@@ -262,6 +262,6 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 | Tool | Description |
 |------|-------------|
 | `word_live_undo` | Undo last N operations (each tool call = one undo entry) |
-| `word_screen_capture` | Screenshot of the Word window (with optional `page` navigation on Windows) |
+| `word_screen_capture` | Serialized screenshot of the Word window (single `page` or multi-page `pages` navigation on Windows) |
 
 </details>

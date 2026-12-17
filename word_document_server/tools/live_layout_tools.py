@@ -472,9 +472,12 @@ async def word_live_set_paragraph_spacing(
 
     Supports single-range mode and batch mode (`operations` list executed in a single
     undo record with optional `app.ScreenUpdating = False`).
-    If `0 < line_spacing <= 5.0` and `line_spacing_rule` is None or `"multiple"`,
-    it is automatically treated as a line multiplier (`line_spacing * 12.0` pt, e.g.,
-    `1.5` -> `18.0` pt); values `> 5.0` are applied as points directly.
+    If `line_spacing_rule` is `"single"`, `"1.5"`/`"1.5_lines"`, or `"double"`, only
+    `LineSpacingRule` is set and numeric `line_spacing` is ignored so Word does not
+    collapse lines to `1.0 pt`. Otherwise, if `0 < line_spacing <= 5.0` and
+    `line_spacing_rule` is None or `"multiple"`, `line_spacing` is treated as a line
+    multiplier (`line_spacing * 12.0` pt, e.g., `1.5` -> `18.0` pt); values `> 5.0`
+    are applied as points directly.
 
     Args:
         filename: Document name or path (None = active document).
@@ -484,7 +487,7 @@ async def word_live_set_paragraph_spacing(
         space_before_pt: Space before paragraph in points.
         space_after_pt: Space after paragraph in points.
         line_spacing: Line multiplier (<=5.0 for multiple/auto) or value in points (>5.0 / exact / at_least).
-        line_spacing_rule: "single", "1.5_lines", "double", "at_least", "exactly", or "multiple".
+        line_spacing_rule: "single", "1.5" / "1.5_lines", "double", "at_least", "exactly", or "multiple".
         keep_with_next: Keep paragraph with next paragraph on same page (True/False).
         keep_together: Keep all lines of paragraph on same page (True/False).
         alignment: Paragraph alignment - "left", "center", "right", "justify".
@@ -516,12 +519,15 @@ async def word_live_set_paragraph_spacing(
 
         rule_map = {
             "single": 0,
+            "1.5": 1,
             "1.5_lines": 1,
             "double": 2,
             "at_least": 3,
             "exactly": 4,
+            "exact": 4,
             "multiple": 5,
         }
+        preset_rules = {"single", "1.5", "1.5_lines", "double"}
         align_map = {"left": 0, "center": 1, "right": 2, "justify": 3}
         tab_align_map = {"left": 0, "center": 1, "right": 2, "decimal": 3}
         tab_leader_map = {"none": 0, "dots": 1, "dashes": 2}
@@ -531,9 +537,13 @@ async def word_live_set_paragraph_spacing(
                 pf.SpaceBefore = op["space_before_pt"]
             if op.get("space_after_pt") is not None:
                 pf.SpaceAfter = op["space_after_pt"]
-            op_rule = op.get("line_spacing_rule")
+            op_rule_raw = op.get("line_spacing_rule")
+            op_rule = op_rule_raw.strip().lower() if isinstance(op_rule_raw, str) else None
             op_ls = op.get("line_spacing")
-            if op_ls is not None and 0 < float(op_ls) <= 5.0 and op_rule in (None, "multiple"):
+            if op_rule in preset_rules:
+                # Preset rules ignore numeric line_spacing to prevent Word from flipping to 1.0 pt Exactly.
+                pf.LineSpacingRule = rule_map[op_rule]
+            elif op_ls is not None and 0 < float(op_ls) <= 5.0 and op_rule in (None, "multiple"):
                 pf.LineSpacingRule = 5  # wdLineSpaceMultiple
                 pf.LineSpacing = float(op_ls) * 12.0
             else:

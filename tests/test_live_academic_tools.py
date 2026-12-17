@@ -1970,6 +1970,252 @@ class TestLiveAcademicTools(unittest.TestCase):
             "a_(n+1) + z^(-1) + x^(a_(k-1))",
         )
 
+    def test_v23_spacing_preset_rules_ignore_numeric_line_spacing(self):
+        from word_document_server.tools import live_layout_tools
+
+        app, doc = self._mock_com()
+        app.ScreenUpdating = True
+        p1, p2, p3 = _make_para("P1\r"), _make_para("P2\r"), _make_para("P3\r")
+        for p in (p1, p2, p3):
+            p.Format.LineSpacing = 12.0
+            p.Format.LineSpacingRule = 5
+        paras = {1: p1, 2: p2, 3: p3}
+        doc.Paragraphs = MagicMock()
+        doc.Paragraphs.Count = 3
+        doc.Paragraphs.side_effect = lambda idx: paras[idx]
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_single = _call_tool(live_layout_tools.word_live_set_paragraph_spacing(
+                paragraph_index=1, line_spacing=1, line_spacing_rule="single",
+            ))
+            r_one_half = _call_tool(live_layout_tools.word_live_set_paragraph_spacing(
+                paragraph_index=2, line_spacing=1.5, line_spacing_rule="1.5",
+            ))
+            self.assertTrue(r_single.get("success"), r_single)
+            self.assertEqual(p1.Format.LineSpacingRule, 0)
+            self.assertEqual(p1.Format.LineSpacing, 12.0)
+            self.assertTrue(r_one_half.get("success"), r_one_half)
+            self.assertEqual(p2.Format.LineSpacingRule, 1)
+            self.assertEqual(p2.Format.LineSpacing, 12.0)
+
+            p1.Format.LineSpacingRule = 5
+            p2.Format.LineSpacingRule = 5
+            r_batch = _call_tool(live_layout_tools.word_live_set_paragraph_spacing(
+                operations=[
+                    {"start_paragraph": 1, "line_spacing": 1, "line_spacing_rule": "SINGLE"},
+                    {"start_paragraph": 2, "line_spacing": 2, "line_spacing_rule": "double"},
+                    {"start_paragraph": 3, "line_spacing": 1.5},
+                ],
+            ))
+
+        self.assertTrue(r_batch.get("success"), r_batch)
+        self.assertEqual(p1.Format.LineSpacingRule, 0)
+        self.assertEqual(p1.Format.LineSpacing, 12.0)
+        self.assertEqual(p2.Format.LineSpacingRule, 2)
+        self.assertEqual(p2.Format.LineSpacing, 12.0)
+        self.assertEqual(p3.Format.LineSpacingRule, 5)
+        self.assertAlmostEqual(p3.Format.LineSpacing, 18.0, places=2)
+
+    def test_v23_screen_capture_lock_and_multi_page(self):
+        import io
+        import os
+        import tempfile
+        import threading
+        import time
+        from PIL import Image
+        from word_document_server.tools import screen_capture_tools
+
+        app, doc = self._mock_com()
+        doc.ActiveWindow.Hwnd = 999
+        buf = io.BytesIO()
+        Image.new("RGB", (20, 15)).save(buf, "PNG")
+        png_data = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_out = os.path.join(tmpdir, "shot.png")
+            with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+                 patch("word_document_server.core.word_com.find_document", return_value=doc), \
+                 patch("word_document_server.tools.screen_capture_tools.time.sleep") as mock_sleep, \
+                 patch("word_document_server.tools.screen_capture_tools._capture_window_to_png", return_value=png_data):
+                r_multi = _call_tool(screen_capture_tools.word_screen_capture(
+                    output_path=base_out, pages=[1, 3],
+                ))
+                r_single = _call_tool(screen_capture_tools.word_screen_capture(
+                    output_path=os.path.join(tmpdir, "single.png"), page=2,
+                ))
+
+            self.assertTrue(r_multi.get("success"), r_multi)
+            self.assertEqual(r_multi["count"], 2)
+            self.assertEqual([c["page"] for c in r_multi["captures"]], [1, 3])
+            self.assertTrue(r_multi["captures"][0]["path"].endswith("shot_p1.png"))
+            self.assertTrue(r_multi["captures"][1]["path"].endswith("shot_p3.png"))
+            self.assertTrue(os.path.isfile(r_multi["captures"][0]["path"]))
+            self.assertTrue(os.path.isfile(r_multi["captures"][1]["path"]))
+            self.assertEqual(mock_sleep.call_count, 3)
+            self.assertTrue(r_single.get("success"), r_single)
+            self.assertEqual(r_single["page"], 2)
+            goto_counts = [c.kwargs["Count"] for c in app.Selection.GoTo.call_args_list]
+            self.assertEqual(goto_counts, [1, 3, 2])
+
+            # Verify _CAPTURE_LOCK prevents concurrent capture overlap
+            active_workers = 0
+            max_overlap = 0
+            guard = threading.Lock()
+
+            def _slow_capture(_hwnd):
+                nonlocal active_workers, max_overlap
+                with guard:
+                    active_workers += 1
+                    max_overlap = max(max_overlap, active_workers)
+                time.sleep(0.05)
+                with guard:
+                    active_workers -= 1
+                return png_data
+
+            with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+                 patch("word_document_server.core.word_com.find_document", return_value=doc), \
+                 patch("word_document_server.tools.screen_capture_tools.time.sleep"), \
+                 patch("word_document_server.tools.screen_capture_tools._capture_window_to_png", side_effect=_slow_capture):
+                t1 = threading.Thread(target=lambda: asyncio.run(
+                    screen_capture_tools.word_screen_capture(output_path=os.path.join(tmpdir, "t1.png"), page=1)
+                ))
+                t2 = threading.Thread(target=lambda: asyncio.run(
+                    screen_capture_tools.word_screen_capture(output_path=os.path.join(tmpdir, "t2.png"), page=2)
+                ))
+                t1.start()
+                t2.start()
+                t1.join()
+                t2.join()
+            self.assertEqual(max_overlap, 1)
+
+    def test_v23_list_open_broken_collection_fallback_and_errors(self):
+        from word_document_server.core import word_com
+        from word_document_server.tools import live_read_tools
+
+        class com_error(Exception):
+            pass
+
+        missing_member = com_error(
+            -2147352567, "Exception occurred.",
+            (0, "Microsoft Word", "The requested member of the collection does not exist.", "", 0, -2146822347),
+            None,
+        )
+
+        # Case A: Documents(1) fails in /Automation -Embedding / Compatibility Mode, ActiveDocument works
+        app, _ = self._mock_com()
+        active_doc = MagicMock()
+        active_doc.Name = "skripsi.docx"
+        active_doc.FullName = r"D:\docs\skripsi.docx"
+        active_doc.Saved = True
+        active_doc.TrackRevisions = False
+        active_doc.ComputeStatistics.return_value = 12
+        app.ActiveDocument = active_doc
+        docs_col = MagicMock()
+        docs_col.Count = 1
+        docs_col.side_effect = missing_member
+        docs_col.__iter__.side_effect = lambda: iter([])
+        app.Documents = docs_col
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app):
+            r_list = _call_tool(live_read_tools.word_live_list_open())
+            found = word_com.find_document(app, "skripsi.docx")
+
+        self.assertTrue(r_list.get("success"), r_list)
+        self.assertEqual(r_list["count"], 1)
+        self.assertEqual(r_list["documents"][0]["name"], "skripsi.docx")
+        self.assertTrue(r_list["documents"][0]["active"])
+        self.assertIs(found, active_doc)
+
+        # Case B: Documents(1) succeeds and matches ActiveDocument -> deduplicated to count == 1
+        docs_ok = MagicMock()
+        docs_ok.Count = 1
+        docs_ok.side_effect = lambda idx: active_doc
+        app.Documents = docs_ok
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app):
+            r_dedup = _call_tool(live_read_tools.word_live_list_open())
+        self.assertEqual(r_dedup["count"], 1)
+
+        # Case C: Both Documents(1) and ActiveDocument fail -> structured COM error
+        app_bad, _ = self._mock_com()
+        type(app_bad).ActiveDocument = property(lambda self: (_ for _ in ()).throw(missing_member))
+        docs_bad = MagicMock()
+        docs_bad.Count = 1
+        docs_bad.side_effect = missing_member
+        docs_bad.__iter__.side_effect = lambda: iter([])
+        app_bad.Documents = docs_bad
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app_bad):
+            r_err = _call_tool(live_read_tools.word_live_list_open())
+        self.assertEqual(r_err["context"], "word_live_list_open")
+        self.assertEqual(r_err["hresult"], "0x800a1735")
+        self.assertIn("requested member", r_err["error"])
+
+    def test_v23_manage_style_existing_list_template_and_unnumbered_warning(self):
+        app, doc = self._mock_com()
+        lv2 = MagicMock()
+        lt_existing = MagicMock()
+        lt_existing.ListLevels.return_value = lv2
+
+        s_h2 = MagicMock()
+        s_h2.NameLocal = "Heading 2"
+        s_h2.BuiltIn = True
+        s_h2.Type = 1
+        s_h2.ListTemplate = lt_existing
+        s_h2.ListLevelNumber = 2
+        s_h2.Font = SimpleNamespace(Name="Times New Roman", Size=12.0, Bold=True, Italic=False, Underline=0, Color=0)
+        s_h2.ParagraphFormat = SimpleNamespace(
+            Alignment=0, LineSpacingRule=0, LineSpacing=12.0,
+            SpaceBefore=0.0, SpaceAfter=0.0, FirstLineIndent=0.0,
+            LeftIndent=0.0, KeepWithNext=False, KeepTogether=False,
+            OutlineLevel=2, TabStops=MagicMock(),
+        )
+
+        s_body = MagicMock()
+        s_body.NameLocal = "BodyPlain"
+        s_body.BuiltIn = False
+        s_body.Type = 1
+        s_body.ListTemplate = None
+        s_body.Font = SimpleNamespace(Name="Calibri", Size=11.0, Bold=False, Italic=False, Underline=0, Color=0)
+        s_body.ParagraphFormat = SimpleNamespace(
+            Alignment=0, LineSpacingRule=0, LineSpacing=12.0,
+            SpaceBefore=0.0, SpaceAfter=0.0, FirstLineIndent=0.0,
+            LeftIndent=0.0, KeepWithNext=False, KeepTogether=False,
+            OutlineLevel=10, TabStops=MagicMock(),
+        )
+        doc.Styles.side_effect = lambda name: s_h2 if name == "Heading 2" else s_body
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_h2 = _call_tool(live_tools.word_live_manage_style(
+                action="update",
+                style_name="Heading 2",
+                trailing_character="none",
+                number_position_cm=0.5,
+                text_position_cm=1.25,
+            ))
+            r_plain = _call_tool(live_tools.word_live_manage_style(
+                action="update",
+                style_name="BodyPlain",
+                trailing_character="none",
+                number_position_cm=0.5,
+            ))
+
+        self.assertTrue(r_h2.get("success"), r_h2)
+        self.assertNotIn("warnings", r_h2)
+        lt_existing.ListLevels.assert_called_once_with(2)
+        self.assertEqual(lv2.TrailingCharacter, 2)
+        pt_cm = 72.0 / 2.54
+        self.assertAlmostEqual(lv2.NumberPosition, 0.5 * pt_cm, places=2)
+        self.assertAlmostEqual(lv2.TextPosition, 1.25 * pt_cm, places=2)
+        self.assertEqual(lv2.TabPosition, 0)
+
+        self.assertTrue(r_plain.get("success"), r_plain)
+        self.assertIn("warnings", r_plain)
+        self.assertIn("ListTemplate", r_plain["warnings"][0])
+        self.assertIn("trailing_character", r_plain["warnings"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
