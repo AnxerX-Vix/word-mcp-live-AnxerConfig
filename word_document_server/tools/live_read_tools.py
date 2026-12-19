@@ -369,6 +369,14 @@ def _compact_item(info: dict, fields: Optional[List[str]] = None, omit_defaults:
     return filtered
 
 
+_COMPACT_PRESET_FIELDS = {
+    "index", "text_preview", "style", "list_string", "list_type", "list_level",
+    "left_indent_pt", "first_line_indent_pt", "space_before_pt", "space_after_pt",
+    "line_spacing", "line_spacing_rule", "alignment", "page_break_before", "keep_with_next",
+    "in_table", "table_index", "row", "col", "is_row_end_mark",
+}
+
+
 async def word_live_get_paragraph_format(
     filename: Optional[str] = None,
     start_paragraph: int = None,
@@ -380,6 +388,7 @@ async def word_live_get_paragraph_format(
     include_table_info: bool = False,
     exclude_tables: bool = False,
     styles: Optional[List[str]] = None,
+    compact: bool = False,
 ) -> str:
     """[Requires Word open — Windows or macOS] Inspect paragraph formatting properties for diagnostics.
 
@@ -387,13 +396,16 @@ async def word_live_get_paragraph_format(
     debugging layout issues like unexpected page breaks (caused by keep_with_next chains),
     broken list formatting, wrong styles, or inconsistent fonts.
 
-    Supports token-efficient filtering via `fields`, `omit_defaults=True` (omits None, False,
-    0, 0.0, "", [], and style=="Normal" unless listed in `fields`), `text_preview_chars`,
-    `exclude_tables=True` (skip table paragraphs), and `styles` (filter to matching style names).
-    Includes ruler properties (`left_indent_pt`, `first_line_indent_pt`, custom `tab_stops`),
-    accurate list numbering styles (`list_type`), and table cell metadata (`in_table`,
-    `table_index`, `row`, `col`, `is_row_end_mark`) when `include_table_info=True` or
-    automatically when a cell mark (`\\u0007`) is present.
+    Supports token-efficient filtering via `compact=True` (enables `omit_defaults=True`,
+    uses a concise structural preset without `tab_stops` unless explicitly requested in
+    `fields`, and defaults `text_preview_chars` to 50), `fields`, `omit_defaults=True`
+    (omits None, False, 0, 0.0, "", [], and style=="Normal" unless listed in `fields`),
+    `text_preview_chars`, `exclude_tables=True` (skip table paragraphs), and `styles`
+    (filter to matching style names). Includes ruler properties (`left_indent_pt`,
+    `first_line_indent_pt`, deduplicated custom `tab_stops`), accurate list numbering
+    styles (`list_type`), and table cell metadata (`in_table`, `table_index`, `row`,
+    `col`, `is_row_end_mark`) when `include_table_info=True` or automatically when a
+    cell mark (`\\u0007`) is present.
 
     Args:
         filename: Document name or path (None = active document).
@@ -402,10 +414,13 @@ async def word_live_get_paragraph_format(
         include_runs: Include per-run (word-level) formatting detail (default False).
         fields: Optional list of field names to keep in each paragraph dict.
         omit_defaults: If True, omit default/empty values to shrink JSON payload.
-        text_preview_chars: Max characters for text_preview (default 80).
+        text_preview_chars: Max characters for text_preview (default 80, or 50 when compact=True).
         include_table_info: Include table/cell location metadata (auto-enabled on \\u0007).
         exclude_tables: If True, skip paragraphs located inside Word tables (Windows).
         styles: Optional list of style names to include, case-insensitive (e.g. ["Heading 1", "Heading 2"]) (Windows).
+        compact: If True, enable `omit_defaults=True`, shorten default `text_preview_chars` to 50,
+            and restrict output to a concise structural preset excluding `tab_stops` unless `fields`
+            is provided explicitly (Windows).
 
     Returns:
         JSON with formatting details per paragraph.
@@ -449,7 +464,8 @@ async def word_live_get_paragraph_format(
                 for tf in ("in_table", "table_index", "row", "col", "is_row_end_mark"):
                     if tf not in eff_fields:
                         eff_fields.append(tf)
-        preview_limit = 80 if text_preview_chars is None else max(0, int(text_preview_chars))
+        eff_omit_defaults = True if compact else omit_defaults
+        preview_limit = (50 if compact else 80) if text_preview_chars is None else max(0, int(text_preview_chars))
         style_filter = {s.lower() for s in styles if s} if styles is not None else None
         table_starts = None
         # One span instead of doc.Paragraphs(i) per index (each is O(i) in Word).
@@ -505,6 +521,7 @@ async def word_live_get_paragraph_format(
             TAB_ALIGN_NAMES = {0: "left", 1: "center", 2: "right", 3: "decimal", 4: "bar", 6: "list"}
             TAB_LEADER_NAMES = {0: "none", 1: "dots", 2: "dashes", 3: "lines", 4: "heavy", 5: "middle_dot"}
             tab_stops = []
+            seen_tabs = set()
             try:
                 ts_col = getattr(fmt, "TabStops", None)
                 if ts_col is not None:
@@ -513,10 +530,17 @@ async def word_live_get_paragraph_format(
                     for ts in ts_items:
                         if not getattr(ts, "CustomTab", True):
                             continue
+                        pos_pt = float(ts.Position)
+                        t_align = TAB_ALIGN_NAMES.get(ts.Alignment, str(ts.Alignment))
+                        t_leader = TAB_LEADER_NAMES.get(ts.Leader, str(ts.Leader))
+                        t_key = (round(pos_pt, 2), t_align, t_leader)
+                        if t_key in seen_tabs:
+                            continue
+                        seen_tabs.add(t_key)
                         tab_stops.append({
-                            "position_pt": float(ts.Position),
-                            "alignment": TAB_ALIGN_NAMES.get(ts.Alignment, str(ts.Alignment)),
-                            "leader": TAB_LEADER_NAMES.get(ts.Leader, str(ts.Leader)),
+                            "position_pt": pos_pt,
+                            "alignment": t_align,
+                            "leader": t_leader,
                         })
             except Exception:
                 pass
@@ -643,7 +667,9 @@ async def word_live_get_paragraph_format(
                 except Exception:
                     info["runs_error"] = "Could not read word-level formatting"
 
-            results.append(_compact_item(info, fields=eff_fields, omit_defaults=omit_defaults))
+            if compact and fields is None:
+                info = {k: v for k, v in info.items() if k in _COMPACT_PRESET_FIELDS}
+            results.append(_compact_item(info, fields=eff_fields, omit_defaults=eff_omit_defaults))
 
         return json.dumps({
             "success": True,

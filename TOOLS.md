@@ -177,14 +177,14 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 | Tool | Description |
 |------|-------------|
 | `word_live_insert_text` | Insert text at a position (with optional tracked changes) |
-| `word_live_delete_text` | Delete a character range |
-| `word_live_replace_text` | Find & replace across all `StoryRanges` (headers, footers, footnotes, textboxes) and >255-char text |
-| `word_live_insert_paragraphs` | Insert multiple paragraphs near a target (by text or index) in a single undo record |
+| `word_live_delete_text` | Delete a character range or batch `operations` / `paragraph_indices` in descending order inside one undo record |
+| `word_live_replace_text` | Find & replace across all `StoryRanges` (headers, footers, footnotes, textboxes), >255-char text, and optional `delete_empty_paragraph` cleanup |
+| `word_live_insert_paragraphs` | Insert multiple paragraphs near a target (by text or index) or batch `operations` in a single undo record |
 | `word_live_format_text` | Format text (bold, italic, font, highlight, alignment, page break, `whole_word`, and batch `operations`) |
 | `word_live_add_table` | Insert a table |
 | `word_live_format_table` | Format table borders (all or per-side), repeating header rows, row breaks, cell alignment, padding, and shading |
-| `word_live_apply_list` | Apply bullet, numbered, outline, or multilevel list formatting (`level` 0–8) |
-| `word_live_setup_heading_numbering` | Auto-numbered headings (1. / 1.1 / 1.1.1) with configurable style |
+| `word_live_apply_list` | Apply bullet, numbered, outline, or multilevel list formatting (`level` 0–8, `ListTemplate` reuse for `continue_previous`, cm positions, `trailing_character`) |
+| `word_live_setup_heading_numbering` | Auto-numbered headings (1. / 1.1 / 1.1.1) with configurable style, `h*_number_style`, cm positions, and delimiter-safe `strip_letter_prefixes` |
 | `word_live_modify_table` | Modify table structure (`set_cell`, `set_row`, `set_range`, batch `operations`, rows/columns, merge, autofit, delete, `insert_image_in_cell`, `add_nested_table`) |
 | `word_live_save` | Save document in place or save-as to a new path (docx, pdf, rtf, txt) |
 | `word_live_toggle_track_changes` | Toggle or explicitly set track changes mode on/off |
@@ -215,7 +215,7 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 | `word_live_get_diff` | Compare current document against snapshot — returns only changed paragraphs |
 | `word_live_snapshot_status` | Check snapshot existence and age |
 | `word_live_get_page_text` | Get text from specific page(s) with char offsets for chaining |
-| `word_live_get_paragraph_format` | Inspect paragraph formatting (font, spacing, ruler indents, `tab_stops`, `list_type`, `exclude_tables`/`styles` filters) |
+| `word_live_get_paragraph_format` | Inspect paragraph formatting (font, spacing, ruler indents, deduplicated `tab_stops`, `list_type`, `compact`, `exclude_tables`/`styles` filters) |
 | `word_live_get_info` | Get document metadata (pages, words, sections) |
 | `word_live_find_text` | Find text with context (`search_text` or `find_text` alias); supports wildcards |
 | `word_live_get_undo_history` | List undo stack entries |

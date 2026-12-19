@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-19
+
+### Added
+- **`word_live_setup_heading_numbering`:** Added optional `h1_number_style`, `h2_number_style`, `h3_number_style` (`arabic`, `uppercase_letter`, `lowercase_letter`, `uppercase_roman`, `lowercase_roman`), per-level `h*_number_position_cm` / `h*_text_position_cm` (synchronized via `LinkToListTemplate` and `ParagraphFormat.LeftIndent`/`FirstLineIndent` while preserving `OutlineLevel` and `PageBreakBefore`), and `strip_letter_prefixes` (delimiter-required regexes for `"A. "`, `"b) "`, `"II. "` that leave ordinary words untouched).
+- **`word_live_apply_list`:** Added `number_position_cm`, `text_position_cm`, and `trailing_character` parameters for multilevel lists so indentation is not fixed at `28.0 pt`.
+- **`word_live_insert_paragraphs`:** Added batch `operations` and `suppress_screen_update=True` with full pre-mutation validation, single `undo_record`, `ScreenUpdating` restoration in `finally`, and descending execution order (`"after"` before `"before"` at the same index, preserving relative input order).
+- **`word_live_delete_text`:** Added batch `operations` (`{"start", "end"}`) and `paragraph_indices` (1-based) with `suppress_screen_update=True`, upfront range resolution, overlap merging, descending deletion in one `undo_record`, and final-paragraph protection.
+- **`word_live_replace_text`:** Added `delete_empty_paragraph: bool = False` to remove main-body paragraphs left empty after replacement (e.g., `find_text="^m"`, `replace_text=""`) in descending order, skipping table cells, `\x0c` section breaks, the final document paragraph, and Track Changes mode (with warning).
+- **`word_live_get_paragraph_format`:** Added `compact: bool = False` preset (enables `omit_defaults=True`, defaults `text_preview_chars` to 50, omits non-structural fields and `tab_stops` unless requested via `fields`).
+
+### Fixed
+- **`word_live_apply_list` (`list_type="multilevel"`, `continue_previous=True`):** Scans backward before `start_paragraph` to reuse the previous compatible multilevel `ListTemplate` instead of creating a new template that resets numbering; preserves existing `ListLevel` properties unless explicitly overridden; disables `ContinuePreviousList` when explicit `start_at` is supplied; and falls back to a new template with a warning when no compatible predecessor exists.
+- **`word_live_get_paragraph_format` (`tab_stops`):** Deduplicated identical custom tab stops using `(round(position_pt, 2), alignment, leader)`.
+
 ## [2.3.0] - 2026-12-17
 
 ### Fixed

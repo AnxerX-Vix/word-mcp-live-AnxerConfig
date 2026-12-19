@@ -2280,6 +2280,470 @@ class TestLiveAcademicTools(unittest.TestCase):
         self.assertEqual(s_body.ParagraphFormat.LeftIndent, 7.0)
         self.assertEqual(s_body.ParagraphFormat.FirstLineIndent, 14.0)
 
+    def test_v231_setup_heading_numbering_alpha_positions_and_strip_letters(self):
+        app, doc = self._mock_com()
+        pt_cm = 72.0 / 2.54
+
+        lvs = {
+            1: SimpleNamespace(NumberFormat="", NumberStyle=0, StartAt=1, Alignment=0, TrailingCharacter=0, NumberPosition=0.0, TextPosition=0.0, TabPosition=0.0, LinkedStyle=""),
+            2: SimpleNamespace(NumberFormat="", NumberStyle=0, StartAt=1, Alignment=0, TrailingCharacter=0, NumberPosition=0.0, TextPosition=0.0, TabPosition=0.0, LinkedStyle=""),
+            3: SimpleNamespace(NumberFormat="", NumberStyle=0, StartAt=1, Alignment=0, TrailingCharacter=0, NumberPosition=0.0, TextPosition=0.0, TabPosition=0.0, LinkedStyle=""),
+        }
+        lt = MagicMock()
+        lt.ListLevels.side_effect = lambda lvl: lvs[lvl]
+        doc.ListTemplates.Add.return_value = lt
+
+        def _make_style(name, outline, pbb):
+            s = MagicMock()
+            s.NameLocal = name
+            s.ParagraphFormat = SimpleNamespace(
+                OutlineLevel=outline, PageBreakBefore=pbb,
+                LeftIndent=28.0, FirstLineIndent=-28.0,
+                Alignment=0, SpaceBefore=0.0, SpaceAfter=0.0,
+                LineSpacingRule=0, LineSpacing=12.0,
+                KeepWithNext=False, KeepTogether=False,
+            )
+
+            def _relink(ListTemplate=None, ListLevelNumber=None):
+                s.ParagraphFormat.OutlineLevel = 10
+                s.ParagraphFormat.PageBreakBefore = False
+                s.ParagraphFormat.LeftIndent = 28.0
+                s.ParagraphFormat.FirstLineIndent = -28.0
+
+            s.LinkToListTemplate.side_effect = _relink
+            return s
+
+        styles_map = {
+            -2: _make_style("Heading 1", outline=1, pbb=True),
+            -3: _make_style("Heading 2", outline=2, pbb=False),
+            -4: _make_style("Heading 3", outline=3, pbb=False),
+        }
+        doc.Styles.side_effect = lambda sid: styles_map[sid]
+
+        texts = {
+            1: "A. Judul Utama\r",
+            2: "II. Tinjauan Pustaka\r",
+            3: "b) Sub Bagian\r",
+            4: "A Study Case\r",
+            5: "API Gateway\r",
+        }
+        deleted_spans = []
+        paras = {}
+        for idx, txt in texts.items():
+            p = MagicMock()
+            p.Range.Text = txt
+            p.Range.Start = idx * 100
+            p.Range.End = idx * 100 + len(txt)
+            p.Style.NameLocal = "Normal"
+            p.Format.PageBreakBefore = (idx == 1)
+            paras[idx] = p
+
+        doc.Paragraphs.Count = len(paras)
+        doc.Paragraphs.side_effect = lambda idx: paras[idx]
+
+        def _range(s, e):
+            r = MagicMock()
+            r.Start = s
+            r.End = e
+            r.Delete.side_effect = lambda: deleted_spans.append((s, e, texts[s // 100][s % 100:e % 100]))
+            return r
+
+        doc.Range.side_effect = _range
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            res = _call_tool(live_tools.word_live_setup_heading_numbering(
+                h1_paragraphs=[1, 2, 4, 5],
+                h2_paragraphs=[3],
+                h1_number_style="uppercase_letter",
+                h2_number_style="arabic",
+                h1_number_position_cm=0.0,
+                h1_text_position_cm=1.0,
+                h2_number_position_cm=0.5,
+                h2_text_position_cm=1.5,
+                trailing_character="tab",
+                strip_manual_numbers=True,
+            ))
+
+        self.assertTrue(res.get("success"), res)
+        self.assertEqual(lvs[1].NumberStyle, 3)  # uppercase_letter
+        self.assertEqual(lvs[2].NumberStyle, 0)  # arabic
+        self.assertAlmostEqual(lvs[1].TextPosition, 1.0 * pt_cm, places=2)
+        self.assertAlmostEqual(lvs[1].TabPosition, 1.0 * pt_cm, places=2)
+        self.assertAlmostEqual(lvs[2].NumberPosition, 0.5 * pt_cm, places=2)
+        self.assertAlmostEqual(lvs[2].TextPosition, 1.5 * pt_cm, places=2)
+        self.assertAlmostEqual(styles_map[-2].ParagraphFormat.LeftIndent, 1.0 * pt_cm, places=2)
+        self.assertAlmostEqual(styles_map[-2].ParagraphFormat.FirstLineIndent, -1.0 * pt_cm, places=2)
+        self.assertEqual(styles_map[-2].ParagraphFormat.OutlineLevel, 1)
+        self.assertTrue(styles_map[-2].ParagraphFormat.PageBreakBefore)
+        self.assertAlmostEqual(styles_map[-3].ParagraphFormat.LeftIndent, 1.5 * pt_cm, places=2)
+        self.assertAlmostEqual(styles_map[-3].ParagraphFormat.FirstLineIndent, (0.5 - 1.5) * pt_cm, places=2)
+        self.assertEqual(styles_map[-3].ParagraphFormat.OutlineLevel, 2)
+        styles_map[-2].LinkToListTemplate.assert_called_once_with(ListTemplate=lt, ListLevelNumber=1)
+        styles_map[-3].LinkToListTemplate.assert_called_once_with(ListTemplate=lt, ListLevelNumber=2)
+
+        # Stripped only delimiter-terminated prefixes, leaving ordinary words untouched
+        self.assertEqual(res["stripped"], 3)
+        self.assertEqual([d[2] for d in deleted_spans], ["A. ", "II. ", "b) "])
+
+    def test_v231_apply_list_multilevel_continue_previous_and_cm_indents(self):
+        app, doc = self._mock_com()
+        pt_cm = 72.0 / 2.54
+
+        prev_lv1 = SimpleNamespace(
+            NumberFormat="%1.", NumberStyle=3, StartAt=1,
+            TrailingCharacter=0, NumberPosition=0.0, TextPosition=18.0, TabPosition=18.0,
+        )
+        prev_lt = MagicMock()
+        prev_lt.OutlineNumbered = True
+        prev_lt.ListLevels.side_effect = lambda lvl: prev_lv1
+
+        p1 = MagicMock()
+        p1.Range.ListFormat.ListTemplate = prev_lt
+        p1.Range.ListFormat.ListType = 4
+        p1.Range.Start, p1.Range.End = 0, 10
+        p2 = MagicMock()
+        p2.Range.ListFormat.ListTemplate = None
+        p2.Range.ListFormat.ListType = 0
+        p2.Range.Start, p2.Range.End = 10, 20
+        p3 = MagicMock()
+        p3.Range.ListFormat.ListTemplate = None
+        p3.Range.ListFormat.ListType = 0
+        p3.Range.Start, p3.Range.End = 20, 30
+        p3.Format = SimpleNamespace(LeftIndent=28.0, FirstLineIndent=-28.0)
+
+        paras = {1: p1, 2: p2, 3: p3}
+        doc.Paragraphs.Count = 3
+        doc.Paragraphs.side_effect = lambda idx: paras[idx]
+        applied_rng = MagicMock()
+        doc.Range.return_value = applied_rng
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_reuse = _call_tool(live_tools.word_live_apply_list(
+                start_paragraph=3, end_paragraph=3,
+                list_type="multilevel", continue_previous=True,
+                number_position_cm=0.2, text_position_cm=1.0, trailing_character="tab",
+            ))
+
+        self.assertTrue(r_reuse.get("success"), r_reuse)
+        self.assertTrue(r_reuse.get("reused_previous_template"))
+        self.assertNotIn("warnings", r_reuse)
+        doc.ListTemplates.Add.assert_not_called()
+        # Preserved existing NumberFormat/NumberStyle on reused template
+        self.assertEqual(prev_lv1.NumberFormat, "%1.")
+        self.assertEqual(prev_lv1.NumberStyle, 3)
+        self.assertAlmostEqual(prev_lv1.NumberPosition, 0.2 * pt_cm, places=2)
+        self.assertAlmostEqual(prev_lv1.TextPosition, 1.0 * pt_cm, places=2)
+        self.assertAlmostEqual(prev_lv1.TabPosition, 1.0 * pt_cm, places=2)
+        self.assertAlmostEqual(p3.Format.LeftIndent, 1.0 * pt_cm, places=2)
+        self.assertAlmostEqual(p3.Format.FirstLineIndent, (0.2 - 1.0) * pt_cm, places=2)
+        applied_rng.ListFormat.ApplyListTemplateWithLevel.assert_called_once_with(
+            ListTemplate=prev_lt, ContinuePreviousList=True, ApplyTo=2, DefaultListBehavior=0,
+        )
+
+        # Fallback when no previous compatible list exists + explicit start_at disables ContinuePreviousList
+        p1.Range.ListFormat.ListTemplate = None
+        p1.Range.ListFormat.ListType = 0
+        new_lv1 = SimpleNamespace(
+            NumberFormat="", NumberStyle=0, StartAt=1, Alignment=0,
+            TrailingCharacter=0, NumberPosition=0.0, TextPosition=0.0, TabPosition=0.0,
+        )
+        new_lt = MagicMock()
+        new_lt.ListLevels.return_value = new_lv1
+        doc.ListTemplates.Add.return_value = new_lt
+        applied_rng.reset_mock()
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_fallback = _call_tool(live_tools.word_live_apply_list(
+                start_paragraph=2, end_paragraph=2,
+                list_type="multilevel", continue_previous=True,
+                number_format={1: "%1."}, start_at={1: 4},
+                trailing_character="space",
+            ))
+
+        self.assertTrue(r_fallback.get("success"), r_fallback)
+        self.assertFalse(r_fallback.get("reused_previous_template"))
+        self.assertIn("warnings", r_fallback)
+        doc.ListTemplates.Add.assert_called_once()
+        self.assertEqual(new_lv1.StartAt, 4)
+        self.assertEqual(new_lv1.TrailingCharacter, 1)
+        self.assertEqual(new_lv1.TabPosition, 0.0)
+        applied_rng.ListFormat.ApplyListTemplateWithLevel.assert_called_once_with(
+            ListTemplate=new_lt, ContinuePreviousList=False, ApplyTo=2, DefaultListBehavior=0,
+        )
+
+    def test_v231_insert_paragraphs_batch_descending_and_screen_updating(self):
+        app, doc = self._mock_com()
+        app.ScreenUpdating = True
+        doc.Content.End = 40
+        doc.Paragraphs.Count = 4
+
+        events = []
+        paras = {}
+        for idx in range(1, 5):
+            p = MagicMock()
+            p.Range.Start = (idx - 1) * 10
+            p.Range.End = idx * 10
+            paras[idx] = p
+        doc.Paragraphs.side_effect = lambda idx: paras[idx]
+
+        def _range(s, e):
+            r = MagicMock()
+            r.Start = s
+            r.End = e
+            r.Style = None
+            r.Paragraphs.return_value = SimpleNamespace(Range=SimpleNamespace(End=e + 1))
+
+            def _ins_after(txt):
+                events.append(("after", s, txt, r.Style))
+                r.End = s + len(txt)
+
+            def _ins_before():
+                events.append(("before_mark", s))
+
+            r.InsertAfter.side_effect = _ins_after
+            r.InsertParagraphBefore.side_effect = _ins_before
+            return r
+
+        doc.Range.side_effect = _range
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record") as mock_undo:
+            # Invalid operation must abort BEFORE any mutation
+            r_bad = _call_tool(live_tools.word_live_insert_paragraphs(
+                operations=[
+                    {"target_paragraph_index": 2, "paragraphs": ["OK"], "position": "after"},
+                    {"target_paragraph_index": 99, "paragraphs": ["Bad"], "position": "after"},
+                ]
+            ))
+            self.assertIn("error", r_bad)
+            self.assertEqual(len(events), 0)
+            mock_undo.assert_not_called()
+
+            r_ok = _call_tool(live_tools.word_live_insert_paragraphs(
+                operations=[
+                    {"target_paragraph_index": 2, "paragraphs": ["B1"], "position": "before", "style": "Normal"},
+                    {"target_paragraph_index": 2, "paragraphs": ["A1"], "position": "after", "style": "Quote"},
+                    {"target_paragraph_index": 3, "paragraphs": ["C1"], "position": "after"},
+                    {"target_paragraph_index": 2, "paragraphs": ["A2"], "position": "after", "style": "Quote"},
+                ],
+                suppress_screen_update=True,
+            ))
+
+        self.assertTrue(r_ok.get("success"), r_ok)
+        self.assertEqual(r_ok["operations_executed"], 4)
+        self.assertEqual(r_ok["paragraphs_inserted"], 4)
+        mock_undo.assert_called_once_with(app, "MCP: Batch Insert Paragraphs", doc)
+        self.assertTrue(app.ScreenUpdating)
+        # Execution order: idx 3 after -> idx 2 after (op 3 then op 1 to preserve order) -> idx 2 before
+        exec_order = [(r["operation_index"], r["target_paragraph_index"], r["position"], r["style"]) for r in r_ok["results"]]
+        self.assertEqual(exec_order, [
+            (2, 3, "after", "Normal"),
+            (3, 2, "after", "Quote"),
+            (1, 2, "after", "Quote"),
+            (0, 2, "before", "Normal"),
+        ])
+
+    def test_v231_delete_text_batch_operations_and_paragraph_indices(self):
+        app, doc = self._mock_com()
+        app.ScreenUpdating = True
+        doc.Content.End = 50
+        doc.Tables.Count = 0
+
+        paras = {
+            1: MagicMock(Range=SimpleNamespace(Start=0, End=10)),
+            2: MagicMock(Range=SimpleNamespace(Start=10, End=20)),
+            3: MagicMock(Range=SimpleNamespace(Start=20, End=30)),
+            4: MagicMock(Range=SimpleNamespace(Start=30, End=40)),
+            5: MagicMock(Range=SimpleNamespace(Start=40, End=50)),
+        }
+        doc.Paragraphs.Count = 5
+        doc.Paragraphs.side_effect = lambda idx: paras[idx]
+
+        deleted = []
+
+        def _range(s, e):
+            r = MagicMock()
+            r.Start = s
+            r.End = e
+            r.Delete.side_effect = lambda: deleted.append((s, e))
+            return r
+
+        doc.Range.side_effect = _range
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record") as mock_undo:
+            r_bad = _call_tool(live_tools.word_live_delete_text(
+                paragraph_indices=[2, 99],
+            ))
+            self.assertIn("error", r_bad)
+            mock_undo.assert_not_called()
+
+            # Combine overlapping ops (5-15 merges with para 2 = 10-20 -> 5-20), para 4 (30-40), and protected final para 5
+            r_ok = _call_tool(live_tools.word_live_delete_text(
+                operations=[{"start": 5, "end": 15}, {"start": 49, "end": 50}],
+                paragraph_indices=[2, 4, 5],
+                suppress_screen_update=True,
+            ))
+
+        self.assertTrue(r_ok.get("success"), r_ok)
+        self.assertEqual(deleted, [(30, 40), (5, 20)])
+        self.assertEqual(r_ok["ranges_deleted"], 2)
+        self.assertEqual(r_ok["deleted_ranges"], ["30-40", "5-20"])
+        self.assertEqual(len(r_ok["skipped"]), 2)
+        self.assertIn("warnings", r_ok)
+        mock_undo.assert_called_once_with(app, "MCP: Batch Delete Text", doc)
+        self.assertTrue(app.ScreenUpdating)
+
+    def test_v231_replace_text_delete_empty_paragraph_and_guards(self):
+        app, doc = self._mock_com()
+        doc.TrackRevisions = False
+        doc.Shapes = []
+        doc.Content.End = 100
+
+        deleted_labels = []
+
+        def _make_para(label, start, end, text, in_table=False):
+            p = MagicMock()
+            p.Range.Start = start
+            p.Range.End = end
+            p.Range.Text = text
+            p.Range.Information.return_value = in_table
+            p.Range.Delete.side_effect = lambda: deleted_labels.append(label)
+            return p
+
+        p_empty_a = _make_para("empty_a", 0, 1, "\r", in_table=False)
+        p_text = _make_para("text", 10, 20, "Keep me\r", in_table=False)
+        p_sec = _make_para("sec", 30, 32, "\x0c\r", in_table=False)
+        p_tbl = _make_para("tbl", 40, 42, "\r\x07", in_table=True)
+        p_empty_b = _make_para("empty_b", 50, 51, "\r", in_table=False)
+        p_final = _make_para("final", 99, 100, "\r", in_table=False)
+        candidates = [p_empty_a, p_text, p_sec, p_tbl, p_empty_b, p_final]
+
+        story = MagicMock()
+        story.StoryType = 1
+        story.NextStoryRange = None
+        story.ShapeRange.Count = 0
+        dup = MagicMock()
+        dup._idx = 0
+
+        def _exec(**kwargs):
+            if dup._idx >= len(candidates):
+                return False
+            dup._cur = candidates[dup._idx]
+            dup._idx += 1
+            dup.Start = dup._cur.Range.Start
+            dup.End = dup._cur.Range.Start + 1
+            return True
+
+        dup.Find.Execute.side_effect = _exec
+        dup.Paragraphs.side_effect = lambda _i: dup._cur
+        story.Duplicate = dup
+        doc.StoryRanges = [story]
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_del = _call_tool(live_tools.word_live_replace_text(
+                find_text="^m", replace_text="", delete_empty_paragraph=True,
+            ))
+
+        self.assertTrue(r_del.get("success"), r_del)
+        self.assertEqual(r_del["empty_paragraphs_deleted"], 2)
+        # Deleted descending: empty_b before empty_a; text, section break, table cell, final para kept
+        self.assertEqual(deleted_labels, ["empty_b", "empty_a"])
+
+        # Track Changes active -> skip physical deletion with warning
+        deleted_labels.clear()
+        dup._idx = 0
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_tc = _call_tool(live_tools.word_live_replace_text(
+                find_text="^m", replace_text="", replace_all=False,
+                track_changes=True, delete_empty_paragraph=True,
+            ))
+        self.assertTrue(r_tc.get("success"), r_tc)
+        self.assertEqual(r_tc["empty_paragraphs_deleted"], 0)
+        self.assertEqual(deleted_labels, [])
+        self.assertIn("warnings", r_tc)
+
+    def test_v231_get_paragraph_format_compact_preset_and_tab_dedup(self):
+        from word_document_server.tools import live_read_tools
+
+        app, doc = self._mock_com()
+        long_text = "Heading text " + ("X" * 80) + "\r"
+        p = MagicMock()
+        p.Range.Text = long_text
+        p.Range.Start = 0
+        p.Range.End = len(long_text)
+        p.Range.Style = "Heading 1"
+        p.Range.Font.Name = "Times New Roman"
+        p.Range.Font.Size = 12
+        p.Range.Font.Bold = True
+        p.Range.Font.Italic = False
+        p.Range.Font.Color = 0
+        p.Range.HighlightColorIndex = 0
+        p.Range.Information.return_value = False
+        p.Range.Cells.Count = 0
+        p.Format = SimpleNamespace(
+            Alignment=0, SpaceBefore=12.0, SpaceAfter=0.0,
+            LineSpacing=12.0, LineSpacingRule=0,
+            PageBreakBefore=True, KeepWithNext=False, KeepTogether=False,
+            LeftIndent=36.0, FirstLineIndent=-36.0,
+            TabStops=[
+                SimpleNamespace(CustomTab=True, Position=36.0, Alignment=6, Leader=0),
+                SimpleNamespace(CustomTab=True, Position=36.0001, Alignment=6, Leader=0),
+                SimpleNamespace(CustomTab=True, Position=144.0, Alignment=2, Leader=1),
+            ],
+        )
+        p.Range.ListFormat = SimpleNamespace(ListType=0)
+
+        doc.Paragraphs.Count = 1
+        doc.Paragraphs.return_value = p
+        span = MagicMock()
+        span.Paragraphs = [p]
+        doc.Range.return_value = span
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc):
+            r_compact = _call_tool(live_read_tools.word_live_get_paragraph_format(
+                start_paragraph=1, end_paragraph=1, compact=True,
+            ))
+            r_tabs = _call_tool(live_read_tools.word_live_get_paragraph_format(
+                start_paragraph=1, end_paragraph=1, compact=True,
+                fields=["index", "tab_stops"],
+            ))
+
+        self.assertTrue(r_compact.get("success"), r_compact)
+        item = r_compact["paragraphs"][0]
+        # 50-char preview + "..."
+        self.assertEqual(len(item["text_preview"]), 53)
+        self.assertEqual(item["style"], "Heading 1")
+        self.assertEqual(item["space_before_pt"], 12.0)
+        self.assertTrue(item["page_break_before"])
+        self.assertEqual(item["left_indent_pt"], 36.0)
+        self.assertEqual(item["first_line_indent_pt"], -36.0)
+        # Default/zero/excluded fields omitted
+        self.assertNotIn("tab_stops", item)
+        self.assertNotIn("font_name", item)
+        self.assertNotIn("char_start", item)
+        self.assertNotIn("space_after_pt", item)
+        self.assertNotIn("keep_with_next", item)
+
+        # Explicit fields=["index", "tab_stops"] still returns deduplicated tab stops
+        tabs = r_tabs["paragraphs"][0]["tab_stops"]
+        self.assertEqual(len(tabs), 2)
+        self.assertAlmostEqual(tabs[0]["position_pt"], 36.0, places=2)
+        self.assertEqual(tabs[0]["alignment"], "list")
+        self.assertEqual(tabs[1]["alignment"], "right")
+
 
 if __name__ == "__main__":
     unittest.main()

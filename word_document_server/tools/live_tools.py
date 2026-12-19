@@ -22,6 +22,15 @@ WD_STORY = 6
 # Word COM InsertBefore/InsertAfter limit (~32K chars).
 # We use 30000 as safe margin below 2^15-1 = 32767.
 _INSERT_CHUNK_SIZE = 30000
+_PT_PER_CM = 72.0 / 2.54
+_LIST_NUMBER_STYLE_MAP = {
+    "arabic": 0,
+    "uppercase_roman": 1,
+    "lowercase_roman": 2,
+    "uppercase_letter": 3,
+    "lowercase_letter": 4,
+}
+_TRAILING_CHAR_MAP = {"tab": 0, "space": 1, "none": 2}
 
 
 def _set_range_text_chunked(rng, value: str) -> None:
@@ -463,8 +472,17 @@ async def word_live_apply_list(
     track_changes: bool = False,
     font_color: str = None,
     outline_numbered: bool = True,
+    number_position_cm: Optional[float] = None,
+    text_position_cm: Optional[float] = None,
+    trailing_character: Optional[str] = None,
 ) -> str:
     """[Requires Word open — Windows or macOS] Apply or remove bullet/numbered/multilevel list formatting on paragraphs.
+
+    On Windows, when ``list_type="multilevel"`` and ``continue_previous=True``, scans backward
+    before ``start_paragraph`` to reuse the previous compatible multilevel ``ListTemplate`` instead
+    of creating a new template that resets numbering. Existing list level settings are preserved
+    unless explicitly overridden by parameters. Explicit ``start_at`` values disable
+    ``ContinuePreviousList`` so custom starting numbers are honored.
 
     Args:
         filename: Document name or path (None = active document).
@@ -478,16 +496,16 @@ async def word_live_apply_list(
         continue_previous: If True, continues numbering from a previous list above.
         number_format: (multilevel only) Dict mapping level (int) to format string.
             Example: {1: "4.%1.", 2: "(%2)", 3: "(%3)"} → "4.1.", "(a)", "(i)"
-            Keys are 1-indexed levels. If not provided, defaults to {1: "%1.", 2: "%1.%2."}.
+            Keys are 1-indexed levels. If not provided on a new template, defaults to {1: "%1.", 2: "%1.%2."}.
         number_style: (multilevel only) Dict mapping level (int) to numbering style string.
             Styles: "arabic" (1,2,3), "lowercase_letter" (a,b,c), "uppercase_letter" (A,B,C),
             "lowercase_roman" (i,ii,iii), "uppercase_roman" (I,II,III).
             Example: {1: "arabic", 2: "lowercase_letter", 3: "lowercase_roman"}
             If a string is given instead of dict, applies same style to all levels.
-            Default: "arabic" for all levels.
+            Default: "arabic" for all levels on a new template.
         start_at: (multilevel only) Dict mapping level (int) to starting number.
             Example: {1: 5} → numbering starts at 5.
-            If not provided, starts at 1.
+            If not provided, starts at 1 on a new template.
         level_map: (multilevel only) Dict for per-paragraph list level. Two formats:
             1) {para_index (int): level (int)} — numeric paragraph indices.
             2) {heading_text (str): level (int)} — match by text, robust to index shifts.
@@ -498,9 +516,17 @@ async def word_live_apply_list(
         font_color: (Mac multilevel only) Override font color on list-formatted paragraphs.
             Hex string like "#0D0D0D". Applied after list formatting to override Word's
             blue heading defaults when list templates link to heading styles.
+        outline_numbered: (macOS/compatibility) Whether the multilevel template is outline numbered.
+        number_position_cm: (Windows multilevel) Number position in centimeters. When omitted on a
+            new template, defaults to 0.0 pt; when reusing a previous template, preserves existing value.
+        text_position_cm: (Windows multilevel) Text indent position in centimeters. When omitted on a
+            new template, defaults to 28.0 pt; when reusing a previous template, preserves existing value.
+        trailing_character: (Windows multilevel) Trailing character after the number: "tab", "space",
+            or "none". Sets TabPosition to 0.0 for "space"/"none" and to text position for "tab".
 
     Returns:
-        JSON with result info.
+        JSON with result info, including ``reused_previous_template`` for multilevel lists
+        and ``warnings`` when fallback behavior occurs.
     """
     if _MAC_AVAILABLE:
         from word_document_server.core.word_mac import mac_apply_list
@@ -522,6 +548,12 @@ async def word_live_apply_list(
     if level < 0 or level > 8:
         return json.dumps({"error": f"level must be between 0 and 8, got {level}"})
 
+    trailing_val = None
+    if trailing_character is not None:
+        trailing_val = _TRAILING_CHAR_MAP.get(trailing_character.lower())
+        if trailing_val is None:
+            return json.dumps({"error": f"Invalid trailing_character '{trailing_character}'. Use: tab, space, none"})
+
     if end_paragraph is None:
         end_paragraph = start_paragraph
 
@@ -536,6 +568,9 @@ async def word_live_apply_list(
             return json.dumps({
                 "error": f"Paragraph range {start_paragraph}-{end_paragraph} out of bounds (doc has {total_paras} paragraphs)"
             })
+
+        reused_previous_template = False
+        warnings: List[str] = []
 
         with undo_record(app, "MCP: Apply List", doc):
             prev_tracking = doc.TrackRevisions
@@ -552,34 +587,112 @@ async def word_live_apply_list(
                         doc.Paragraphs(i).Range.ListFormat.RemoveNumbers()
                         formatted += 1
                 elif list_type == "multilevel":
-                    # Create custom multilevel list template (OutlineNumbered gallery)
-                    lt = doc.ListTemplates.Add(OutlineNumbered=True)
+                    lt = None
+                    if continue_previous:
+                        for prev_i in range(start_paragraph - 1, 0, -1):
+                            try:
+                                prev_lf = doc.Paragraphs(prev_i).Range.ListFormat
+                                prev_lt = getattr(prev_lf, "ListTemplate", None)
+                                if prev_lt is None:
+                                    continue
+                                is_compat = (
+                                    getattr(prev_lt, "OutlineNumbered", False) is True
+                                    or getattr(prev_lf, "ListType", 0) in (3, 4, 5)
+                                )
+                                if is_compat:
+                                    _ = prev_lt.ListLevels(1)
+                                    lt = prev_lt
+                                    reused_previous_template = True
+                                    break
+                            except Exception:
+                                continue
+                        if lt is None:
+                            warnings.append(
+                                "No previous compatible multilevel ListTemplate found before "
+                                "start_paragraph; created a new ListTemplate."
+                            )
+
+                    if lt is None:
+                        lt = doc.ListTemplates.Add(OutlineNumbered=True)
+
                     # Normalize dict keys to int (JSON sends string keys)
-                    nf = {int(k): v for k, v in (number_format or {1: "%1.", 2: "%1.%2."}).items()}
+                    nf_explicit = {int(k): v for k, v in number_format.items()} if number_format is not None else {}
+                    nf = nf_explicit if reused_previous_template else ({int(k): v for k, v in (number_format or {1: "%1.", 2: "%1.%2."}).items()})
                     sa = {int(k): v for k, v in (start_at or {}).items()}
                     lm = {int(k): int(v) for k, v in (level_map or {}).items()}
-                    # Map number_style string to wdListNumberStyle constant
-                    style_map = {
-                        "arabic": 0, "lowercase_letter": 4, "uppercase_letter": 3,
-                        "lowercase_roman": 2, "uppercase_roman": 1,
-                    }
-                    # number_style can be a string (same for all) or dict (per-level)
+
                     if isinstance(number_style, dict):
-                        ns_map = {int(k): style_map.get(v, 0) for k, v in number_style.items()}
+                        ns_map = {int(k): _LIST_NUMBER_STYLE_MAP.get(str(v).lower(), 0) for k, v in number_style.items()}
                     elif isinstance(number_style, str):
-                        ns_map = {lvl: style_map.get(number_style, 0) for lvl in nf}
+                        style_levels = nf_explicit if (reused_previous_template and nf_explicit) else nf
+                        if reused_previous_template and not style_levels:
+                            style_levels = {level + 1: ""}
+                        ns_map = {lvl: _LIST_NUMBER_STYLE_MAP.get(number_style.lower(), 0) for lvl in style_levels}
                     else:
                         ns_map = {}
-                    for lvl_num, fmt_str in nf.items():
-                        lv = lt.ListLevels(int(lvl_num))
-                        lv.NumberFormat = fmt_str
-                        lv.NumberStyle = ns_map.get(int(lvl_num), 0)
-                        lv.StartAt = sa.get(int(lvl_num), 1)
-                        lv.Alignment = 0  # left
-                        lv.NumberPosition = 0
-                        lv.TextPosition = 28
-                        lv.TabPosition = 28
-                        # Do NOT set LinkedStyle — avoids Heading style side effects
+
+                    sync_num_pt = None
+                    sync_text_pt = None
+                    has_geom_override = any(x is not None for x in (number_position_cm, text_position_cm, trailing_val))
+
+                    if not reused_previous_template:
+                        eff_num_pt = float(number_position_cm) * _PT_PER_CM if number_position_cm is not None else 0.0
+                        eff_text_pt = float(text_position_cm) * _PT_PER_CM if text_position_cm is not None else 28.0
+                        eff_tc = trailing_val if trailing_val is not None else 0
+                        eff_tab_pt = 0.0 if eff_tc in (1, 2) else eff_text_pt
+                        for lvl_num, fmt_str in nf.items():
+                            lv = lt.ListLevels(int(lvl_num))
+                            lv.NumberFormat = fmt_str
+                            lv.NumberStyle = ns_map.get(int(lvl_num), 0)
+                            lv.StartAt = sa.get(int(lvl_num), 1)
+                            lv.Alignment = 0  # left
+                            if trailing_val is not None:
+                                lv.TrailingCharacter = trailing_val
+                            lv.NumberPosition = eff_num_pt
+                            lv.TextPosition = eff_text_pt
+                            lv.TabPosition = eff_tab_pt
+                            # Do NOT set LinkedStyle — avoids Heading style side effects
+                        if number_position_cm is not None or text_position_cm is not None:
+                            sync_num_pt = eff_num_pt
+                            sync_text_pt = eff_text_pt
+                    else:
+                        # Preserve existing ListLevel settings; update only explicitly supplied fields
+                        target_levels = sorted(
+                            set(nf_explicit.keys())
+                            | set(ns_map.keys())
+                            | set(sa.keys())
+                            | ({level + 1} if has_geom_override else set())
+                        )
+                        for lvl_num in target_levels:
+                            lv = lt.ListLevels(int(lvl_num))
+                            if lvl_num in nf_explicit:
+                                lv.NumberFormat = nf_explicit[lvl_num]
+                            if lvl_num in ns_map:
+                                lv.NumberStyle = ns_map[lvl_num]
+                            if lvl_num in sa:
+                                lv.StartAt = sa[lvl_num]
+                            if has_geom_override:
+                                raw_tc = getattr(lv, "TrailingCharacter", None)
+                                raw_np = getattr(lv, "NumberPosition", None)
+                                raw_tp = getattr(lv, "TextPosition", None)
+                                cur_tc = raw_tc if isinstance(raw_tc, int) and not isinstance(raw_tc, bool) else 0
+                                cur_np = float(raw_np) if isinstance(raw_np, (int, float)) and not isinstance(raw_np, bool) else 0.0
+                                cur_tp = float(raw_tp) if isinstance(raw_tp, (int, float)) and not isinstance(raw_tp, bool) else 0.0
+                                eff_tc = trailing_val if trailing_val is not None else cur_tc
+                                eff_np = float(number_position_cm) * _PT_PER_CM if number_position_cm is not None else cur_np
+                                eff_tp = float(text_position_cm) * _PT_PER_CM if text_position_cm is not None else cur_tp
+                                eff_tab = 0.0 if eff_tc in (1, 2) else eff_tp
+                                if trailing_val is not None:
+                                    lv.TrailingCharacter = trailing_val
+                                if number_position_cm is not None:
+                                    lv.NumberPosition = eff_np
+                                if text_position_cm is not None:
+                                    lv.TextPosition = eff_tp
+                                if text_position_cm is not None or trailing_val is not None:
+                                    lv.TabPosition = eff_tab
+                                if number_position_cm is not None or text_position_cm is not None:
+                                    sync_num_pt = eff_np
+                                    sync_text_pt = eff_tp
 
                     # Apply template to the full range at once (not per-paragraph)
                     rng = doc.Range(
@@ -588,18 +701,25 @@ async def word_live_apply_list(
                     )
                     rng.ListFormat.ApplyListTemplateWithLevel(
                         ListTemplate=lt,
-                        ContinuePreviousList=continue_previous,
+                        ContinuePreviousList=bool(continue_previous and not sa),
                         ApplyTo=2,  # wdListApplyToSelection
                         DefaultListBehavior=0,
                     )
                     formatted = end_paragraph - start_paragraph + 1
 
-                    # Set per-paragraph levels from level_map
+                    # Set per-paragraph levels from level_map and optional explicit cm indents
                     default_lvl = level + 1 if level > 0 else 1
                     for i in range(start_paragraph, end_paragraph + 1):
+                        para = doc.Paragraphs(i)
                         target_lvl = lm.get(i, default_lvl)
                         if target_lvl != 1:
-                            doc.Paragraphs(i).Range.ListFormat.ListLevelNumber = target_lvl
+                            para.Range.ListFormat.ListLevelNumber = target_lvl
+                        if sync_text_pt is not None and sync_num_pt is not None:
+                            try:
+                                para.Format.LeftIndent = sync_text_pt
+                                para.Format.FirstLineIndent = sync_num_pt - sync_text_pt
+                            except Exception:
+                                pass
                 elif list_type == "outline":
                     target_level = level + 1
                     lt = app.ListGalleries(3).ListTemplates(1)
@@ -635,7 +755,7 @@ async def word_live_apply_list(
                     restore_author(app, prev_author)
 
         action = "removed" if remove else f"applied {list_type}"
-        return json.dumps({
+        res = {
             "success": True,
             "document": doc.Name,
             "action": action,
@@ -643,7 +763,12 @@ async def word_live_apply_list(
             "count": formatted,
             "level": level,
             "tracked": track_changes,
-        })
+        }
+        if list_type == "multilevel" and not remove:
+            res["reused_previous_template"] = reused_previous_template
+        if warnings:
+            res["warnings"] = warnings
+        return json.dumps(res)
 
     except Exception as e:
         return format_error_json(e, context="word_live_apply_list")
@@ -675,6 +800,16 @@ async def word_live_setup_heading_numbering(
     h3_space_before: Optional[float] = None,
     h3_space_after: Optional[float] = None,
     trailing_character: str = "tab",
+    h1_number_style: Optional[str] = None,
+    h2_number_style: Optional[str] = None,
+    h3_number_style: Optional[str] = None,
+    h1_number_position_cm: Optional[float] = None,
+    h1_text_position_cm: Optional[float] = None,
+    h2_number_position_cm: Optional[float] = None,
+    h2_text_position_cm: Optional[float] = None,
+    h3_number_position_cm: Optional[float] = None,
+    h3_text_position_cm: Optional[float] = None,
+    strip_letter_prefixes: Optional[bool] = None,
 ) -> str:
     r"""[Requires Word open — Windows or macOS] Set up auto-numbered headings with multilevel list (1. / 1.1 / 1.1.1).
 
@@ -682,11 +817,18 @@ async def word_live_setup_heading_numbering(
     Default formats: Level 1 = "%1." (produces "1."), Level 2 = "%1.%2" (produces "1.1"),
     Level 3 = "%1.%2.%3" (produces "1.1.1").
     Custom formats supported — e.g., h1_number_format="MADDE %1 – " produces "MADDE 1 – ".
+    On Windows, per-level numbering styles (`arabic`, `uppercase_letter`, `lowercase_letter`,
+    `uppercase_roman`, `lowercase_roman`) and ruler positions in centimeters can be applied in
+    a single call, with `LinkToListTemplate` and `ParagraphFormat` indent synchronization while
+    preserving `PageBreakBefore` and `OutlineLevel`.
 
     Applies styles and numbering to the specified paragraphs, preserves existing PageBreakBefore flags,
-    and optionally strips manual number prefixes. Recognizes two patterns:
+    and optionally strips manual number prefixes. Recognizes:
     - Numeric: "1. ", "6.2. ", "10.3 " (regex: ^\d+(\.\d+)*\.?\s+)
     - MADDE: "MADDE 6 – ", "MADDE 10 - " (regex: ^MADDE\s+\d+\s*[–-]\s*)
+    - Letter/Roman (when `strip_letter_prefixes=True`, or automatically when `strip_manual_numbers=True`
+      and any `h*_number_style` is letter/roman): requires a `.` or `)` delimiter followed by whitespace
+      (e.g., "A. ", "b) ", "II. ") so ordinary words like "A Study Case" or "API Gateway" are untouched.
 
     If any style parameter is provided, target Heading styles are customized before applying.
     If no style params are given, only numbering is applied (existing styles are preserved).
@@ -721,6 +863,19 @@ async def word_live_setup_heading_numbering(
         trailing_character: Character inserted after heading number: "tab" (default, wdTrailingTab=0),
             "space" (wdTrailingSpace=1), or "none" (wdTrailingNone=2). Use "none" or "space" for
             centered headings (e.g., "BAB 1") so they do not shift left by a tab stop.
+        h1_number_style: Level 1 numbering style ("arabic", "uppercase_letter", "lowercase_letter",
+            "uppercase_roman", "lowercase_roman"). Defaults to "arabic" when None (Windows).
+        h2_number_style: Level 2 numbering style. Defaults to "arabic" when None (Windows).
+        h3_number_style: Level 3 numbering style. Defaults to "arabic" when None (Windows).
+        h1_number_position_cm: Level 1 number position in centimeters (Windows).
+        h1_text_position_cm: Level 1 text indent position in centimeters (Windows).
+        h2_number_position_cm: Level 2 number position in centimeters (Windows).
+        h2_text_position_cm: Level 2 text indent position in centimeters (Windows).
+        h3_number_position_cm: Level 3 number position in centimeters (Windows).
+        h3_text_position_cm: Level 3 text indent position in centimeters (Windows).
+        strip_letter_prefixes: If True, strip delimiter-terminated letter/roman prefixes (e.g., "A. ",
+            "b) ", "II. "). If None, enabled automatically when `strip_manual_numbers=True` and any
+            `h*_number_style` is letter or roman (Windows).
 
     Returns:
         JSON with h1_applied, h2_applied, h3_applied, and stripped counts.
@@ -756,10 +911,18 @@ async def word_live_setup_heading_numbering(
     if not h1_paragraphs and not h2_paragraphs and not h3_paragraphs:
         return json.dumps({"error": "Provide h1_paragraphs, h2_paragraphs, and/or h3_paragraphs"})
 
-    trailing_map = {"tab": 0, "space": 1, "none": 2}
-    trailing_val = trailing_map.get((trailing_character or "tab").lower())
+    trailing_val = _TRAILING_CHAR_MAP.get((trailing_character or "tab").lower())
     if trailing_val is None:
         return json.dumps({"error": f"Invalid trailing_character '{trailing_character}'. Use: tab, space, none"})
+
+    for param_name, nstyle in (
+        ("h1_number_style", h1_number_style),
+        ("h2_number_style", h2_number_style),
+        ("h3_number_style", h3_number_style),
+    ):
+        if nstyle is not None and nstyle.lower() not in _LIST_NUMBER_STYLE_MAP:
+            valid = ", ".join(_LIST_NUMBER_STYLE_MAP.keys())
+            return json.dumps({"error": f"Invalid {param_name} '{nstyle}'. Use: {valid}"})
 
     try:
         from word_document_server.core.word_com import get_word_app, find_document, undo_record
@@ -781,7 +944,10 @@ async def word_live_setup_heading_numbering(
             return rng if rng.Find.Found else None
 
         use_h3 = bool(h3_paragraphs) or any(
-            p is not None for p in (h3_number_format, h3_font_size, h3_bold, h3_space_before, h3_space_after)
+            p is not None for p in (
+                h3_number_format, h3_font_size, h3_bold, h3_space_before, h3_space_after,
+                h3_number_style, h3_number_position_cm, h3_text_position_cm,
+            )
         )
 
         with undo_record(app, "MCP: Setup Heading Numbering", doc):
@@ -849,27 +1015,40 @@ async def word_live_setup_heading_numbering(
             h1_fmt = h1_number_format or "%1."
             h2_fmt = h2_number_format or "%1.%2"
             level_specs = [
-                (1, h1_fmt, "Heading 1"),
-                (2, h2_fmt, "Heading 2"),
+                (1, -2, h1_fmt, "Heading 1", h1_number_style, h1_number_position_cm, h1_text_position_cm),
+                (2, -3, h2_fmt, "Heading 2", h2_number_style, h2_number_position_cm, h2_text_position_cm),
             ]
             if use_h3:
-                level_specs.append((3, h3_number_format or "%1.%2.%3", "Heading 3"))
+                level_specs.append((
+                    3, -4, h3_number_format or "%1.%2.%3", "Heading 3",
+                    h3_number_style, h3_number_position_cm, h3_text_position_cm,
+                ))
 
-            for lvl_num, fmt_str, linked_style in level_specs:
+            custom_pos_levels = []
+            for lvl_num, style_id, fmt_str, linked_style, nstyle, num_pos_cm, text_pos_cm in level_specs:
                 lv = lt.ListLevels(lvl_num)
                 lv.NumberFormat = fmt_str
-                lv.NumberStyle = 0  # wdListNumberStyleArabic
+                lv.NumberStyle = _LIST_NUMBER_STYLE_MAP[nstyle.lower()] if nstyle else 0
                 lv.StartAt = 1
                 lv.Alignment = 0  # left
-                lv.NumberPosition = 0
                 lv.TrailingCharacter = trailing_val
-                if trailing_val != 0 or len(fmt_str) > 5:
-                    # Non-tab trailing or long format (e.g., "MADDE %1 – ") — no tab indent
-                    lv.TextPosition = 0
-                    lv.TabPosition = 0
+                if num_pos_cm is not None or text_pos_cm is not None:
+                    num_pt = float(num_pos_cm) * _PT_PER_CM if num_pos_cm is not None else 0.0
+                    default_text_pt = 0.0 if (trailing_val != 0 or len(fmt_str) > 5) else 28.0
+                    text_pt = float(text_pos_cm) * _PT_PER_CM if text_pos_cm is not None else default_text_pt
+                    lv.NumberPosition = num_pt
+                    lv.TextPosition = text_pt
+                    lv.TabPosition = 0.0 if trailing_val in (1, 2) else text_pt
+                    custom_pos_levels.append((lvl_num, style_id, num_pt, text_pt))
                 else:
-                    lv.TextPosition = 28  # ~1cm indent for text after number
-                    lv.TabPosition = 28
+                    lv.NumberPosition = 0
+                    if trailing_val != 0 or len(fmt_str) > 5:
+                        # Non-tab trailing or long format (e.g., "MADDE %1 – ") — no tab indent
+                        lv.TextPosition = 0
+                        lv.TabPosition = 0
+                    else:
+                        lv.TextPosition = 28  # ~1cm indent for text after number
+                        lv.TabPosition = 28
                 lv.LinkedStyle = linked_style
 
             # --- Apply styles to paragraphs ---
@@ -1047,13 +1226,44 @@ async def word_live_setup_heading_numbering(
                     DefaultListBehavior=1,
                 )
 
-            # --- Strip manual numbers ---
+            # Re-link and sync ParagraphFormat indents for levels with custom cm positions
+            for lvl_num, style_id, num_pt, text_pt in custom_pos_levels:
+                s = doc.Styles(style_id)
+                pf = s.ParagraphFormat
+                saved_outline = getattr(pf, "OutlineLevel", None)
+                saved_pbb = getattr(pf, "PageBreakBefore", None)
+                s.LinkToListTemplate(ListTemplate=lt, ListLevelNumber=lvl_num)
+                if isinstance(saved_outline, int) and not isinstance(saved_outline, bool) and 1 <= saved_outline <= 10:
+                    pf.OutlineLevel = saved_outline
+                if isinstance(saved_pbb, (bool, int)):
+                    pf.PageBreakBefore = saved_pbb
+                pf.LeftIndent = text_pt
+                pf.FirstLineIndent = num_pt - text_pt
+
+            # --- Strip manual numbers / letter-roman prefixes ---
+            has_alpha_roman = any(
+                (st or "").lower() in ("uppercase_letter", "lowercase_letter", "uppercase_roman", "lowercase_roman")
+                for st in (h1_number_style, h2_number_style, h3_number_style)
+            )
+            do_strip_letters = (
+                strip_letter_prefixes
+                if strip_letter_prefixes is not None
+                else (strip_manual_numbers and has_alpha_roman)
+            )
             stripped = 0
-            if strip_manual_numbers:
-                strip_patterns = [
-                    r"^MADDE\s+\d+\s*[–\-]\s*",  # "MADDE 6 – ", "MADDE 10 - "
-                    r"^\d+(\.\d+)*\.?\s+",         # "1. ", "6.2. ", "10.3 "
-                ]
+            if strip_manual_numbers or do_strip_letters:
+                strip_patterns = []
+                if strip_manual_numbers:
+                    strip_patterns.extend([
+                        r"^MADDE\s+\d+\s*[–\-]\s*",  # "MADDE 6 – ", "MADDE 10 - "
+                        r"^\d+(\.\d+)*\.?\s+",         # "1. ", "6.2. ", "10.3 "
+                    ])
+                if do_strip_letters:
+                    strip_patterns.extend([
+                        r"^(?=[IVXLCDM])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})[\.\)][ \t]+",
+                        r"^(?=[ivxlcdm])m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})[\.\)][ \t]+",
+                        r"^[A-Za-z][\.\)][ \t]+",
+                    ])
                 for para_idx, _ in all_heading_paras:
                     if para_idx < 1 or para_idx > doc.Paragraphs.Count:
                         continue
@@ -1113,6 +1323,7 @@ async def word_live_replace_text(
     use_wildcards: bool = False,
     replace_all: bool = True,
     track_changes: bool = False,
+    delete_empty_paragraph: bool = False,
 ) -> str:
     """[Requires Word open — Windows or macOS] Find and replace text across an open Word document.
 
@@ -1124,6 +1335,12 @@ async def word_live_replace_text(
     Supports Word special characters: ^m (manual page break), ^t (tab), ^p (paragraph mark),
     ^s (non-breaking space), ^l (soft line break), and Word wildcard syntax (with use_wildcards=True).
 
+    When ``delete_empty_paragraph=True`` (for example when removing manual page breaks via
+    ``find_text="^m"``, ``replace_text=""``), tracks touched main-body paragraphs and deletes
+    any that become completely empty in descending offset order. Skips table cells (``\\x07``
+    or ``wdWithInTable``), section breaks (``\\x0c``), and the final paragraph of the document.
+    When Track Changes is active, physical deletion is skipped and reported in ``warnings``.
+
     Args:
         filename: Document name or path (None = active document).
         find_text: Text to find (no 255-char limit on Windows). Supports ^l (soft line break), and with use_wildcards=True supports ^m, ^t, ^p, ^s and Word wildcards.
@@ -1133,9 +1350,10 @@ async def word_live_replace_text(
         use_wildcards: Enable Word wildcards and special characters.
         replace_all: Replace all occurrences (True) or just the first one (False).
         track_changes: Track replacements as revisions.
+        delete_empty_paragraph: If True, delete main-body paragraphs that become empty after replacement (Windows).
 
     Returns:
-        JSON with count of replacements made.
+        JSON with count of replacements made, and ``empty_paragraphs_deleted`` when requested.
     """
     # Convert Word soft line break token (^l) to Chr(11) before control-char validation.
     replace_text = replace_text.replace("^l", "\x0b")
@@ -1179,7 +1397,11 @@ async def word_live_replace_text(
         processed = replace_text.replace("^p", "\r").replace("^t", "\t").replace("^m", "\x0c").replace("^s", "\u00a0").replace("^l", "\x0b")
         long_find = find_text.replace("^p", "\r").replace("^t", "\t").replace("^m", "\x0c").replace("^s", "\u00a0").replace("^l", "\x0b") if not use_wildcards else find_text
 
-        def _replace_in_range(story_rng, remaining: int) -> int:
+        touched_paras = []
+        empty_paragraphs_deleted = 0
+        warnings: List[str] = []
+
+        def _replace_in_range(story_rng, remaining: int, track_empty: bool = False) -> int:
             if remaining <= 0:
                 return 0
             replaced = 0
@@ -1202,6 +1424,11 @@ async def word_live_replace_text(
                         rng.End = story_rng.End
                         continue
                     _set_range_text_chunked(rng, processed)
+                    if track_empty:
+                        try:
+                            touched_paras.append(rng.Paragraphs(1))
+                        except Exception:
+                            pass
                     replaced += 1
                     if not replace_all:
                         break
@@ -1247,12 +1474,22 @@ async def word_live_replace_text(
                         target = story_rng.Duplicate
                         target.SetRange(probe.Start, min(story_rng.End, probe.Start + len(long_find)))
                 _set_range_text_chunked(target, processed)
+                if track_empty:
+                    try:
+                        touched_paras.append(target.Paragraphs(1))
+                    except Exception:
+                        pass
                 replaced += 1
             return replaced
 
         with undo_record(app, "MCP: Replace Text", doc):
             prev_tracking = doc.TrackRevisions
             prev_author = None
+            track_active = bool(track_changes or (not replace_all and prev_tracking))
+            do_delete_empty = bool(delete_empty_paragraph and not track_active)
+            if delete_empty_paragraph and track_active:
+                warnings.append("delete_empty_paragraph was skipped because Track Changes is active.")
+
             if track_changes:
                 doc.TrackRevisions = True
                 prev_author = set_author(app, DEFAULT_AUTHOR)
@@ -1276,10 +1513,11 @@ async def word_live_replace_text(
                 for story in stories:
                     curr = story
                     while curr is not None and count < MAX_REPLACEMENTS:
-                        if getattr(curr, "StoryType", None) == 1:
+                        is_main_story = (getattr(curr, "StoryType", None) == 1)
+                        if is_main_story:
                             has_main_story = True
                         limit = 1 if not replace_all else (MAX_REPLACEMENTS - count)
-                        count += _replace_in_range(curr, limit)
+                        count += _replace_in_range(curr, limit, track_empty=(do_delete_empty and is_main_story))
                         if not replace_all and count >= 1:
                             break
                         try:
@@ -1301,7 +1539,7 @@ async def word_live_replace_text(
 
                 if not has_main_story and (replace_all or count == 0):
                     limit = 1 if not replace_all else (MAX_REPLACEMENTS - count)
-                    count += _replace_in_range(doc.Content, limit)
+                    count += _replace_in_range(doc.Content, limit, track_empty=do_delete_empty)
 
                 if replace_all or count == 0:
                     try:
@@ -1315,12 +1553,51 @@ async def word_live_replace_text(
                                     break
                     except Exception:
                         pass
+
+                if do_delete_empty and touched_paras:
+                    unique_paras = {}
+                    for p in touched_paras:
+                        try:
+                            p_rng = p.Range
+                            p_start, p_end = p_rng.Start, p_rng.End
+                            if isinstance(p_start, int) and isinstance(p_end, int):
+                                unique_paras[(p_start, p_end)] = p
+                        except Exception:
+                            continue
+                    doc_end = getattr(getattr(doc, "Content", None), "End", None)
+                    for (p_start, p_end) in sorted(unique_paras.keys(), key=lambda k: k[0], reverse=True):
+                        p = unique_paras[(p_start, p_end)]
+                        try:
+                            p_rng = p.Range
+                            raw = p_rng.Text
+                            if not isinstance(raw, str):
+                                continue
+                            if "\x07" in raw or "\x0c" in raw:
+                                continue
+                            try:
+                                in_tbl = p_rng.Information(12)  # wdWithInTable
+                                if in_tbl is True or in_tbl == -1:
+                                    continue
+                            except Exception:
+                                pass
+                            cur_end = p_rng.End
+                            if isinstance(doc_end, int) and isinstance(cur_end, int) and cur_end >= doc_end:
+                                continue
+                            if raw.replace("\r", "").replace("\n", "").strip() == "":
+                                p_rng.Delete()
+                                empty_paragraphs_deleted += 1
+                                if isinstance(doc_end, int):
+                                    cur_doc_end = getattr(getattr(doc, "Content", None), "End", None)
+                                    if isinstance(cur_doc_end, int):
+                                        doc_end = cur_doc_end
+                        except Exception:
+                            continue
             finally:
                 doc.TrackRevisions = prev_tracking
                 if track_changes:
                     restore_author(app, prev_author)
 
-        return json.dumps({
+        res = {
             "success": True,
             "document": doc.Name,
             "find_text": find_text,
@@ -1328,7 +1605,12 @@ async def word_live_replace_text(
             "replacements": count,
             "replace_all": replace_all,
             "tracked": track_changes,
-        }, ensure_ascii=False)
+        }
+        if delete_empty_paragraph:
+            res["empty_paragraphs_deleted"] = empty_paragraphs_deleted
+        if warnings:
+            res["warnings"] = warnings
+        return json.dumps(res, ensure_ascii=False)
 
     except Exception as e:
         return json.dumps({"error": describe_error(e)})
@@ -1343,6 +1625,8 @@ async def word_live_insert_paragraphs(
     style: str = None,
     track_changes: bool = False,
     index_base: int = 1,
+    operations: Optional[List[Dict[str, Any]]] = None,
+    suppress_screen_update: bool = True,
 ) -> str:
     """[Windows only] Insert one or more paragraphs near a target paragraph in an open Word document.
 
@@ -1350,24 +1634,191 @@ async def word_live_insert_paragraphs(
     word_live_* tools; pass index_base=0 for legacy 0-based indexing). Inserts all paragraphs
     in forward input order inside a single undo record.
 
+    Also supports batch insertion via ``operations``: all target indices and texts are validated
+    before any COM mutation, then executed in descending index order (with ``"after"`` before
+    ``"before"`` at identical indices) inside a single undo record with screen updates suppressed.
+
     Args:
         filename: Document name or path (None = active document).
-        paragraphs: List of paragraph texts to insert. Each string becomes one Word paragraph.
+        paragraphs: List of paragraph texts to insert (single-call mode). Each string becomes one Word paragraph.
         target_text: Text to search for (first matching paragraph). Mutually exclusive with target_paragraph_index.
         target_paragraph_index: 1-based paragraph index by default (or 0-based when index_base=0).
         position: 'before' or 'after' the target paragraph (default 'after').
         style: Style name for inserted paragraphs. None = "Normal" (avoids inheriting heading styles).
         track_changes: Track insertions as revisions.
         index_base: Index base for target_paragraph_index: 1 (default) or 0 (legacy compatibility).
+        operations: Optional list of batch insertion dicts. Each dict supports ``paragraphs`` (required
+            non-empty list of strings), ``target_paragraph_index`` (required int), and optional
+            ``position`` (defaults to outer ``position``), ``index_base`` (defaults to outer ``index_base``),
+            and ``style`` (defaults to outer ``style`` or ``"Normal"``).
+        suppress_screen_update: If True, temporarily sets ``app.ScreenUpdating = False`` during batch
+            execution and restores it in a ``finally`` block.
 
     Returns:
-        JSON with result info including count of paragraphs inserted.
+        JSON with result info including count of paragraphs inserted (and per-operation summary in batch mode).
     """
     if _MAC_AVAILABLE:
         return json.dumps({"error": "word_live_insert_paragraphs is not yet implemented on macOS"})
 
     if sys.platform != "win32":
         return json.dumps({"error": "Live editing is only available on Windows"})
+
+    if position not in ("before", "after"):
+        return json.dumps({"error": f"position must be 'before' or 'after', got '{position}'"})
+
+    if index_base not in (0, 1):
+        return json.dumps({"error": f"index_base must be 0 or 1, got '{index_base}'"})
+
+    from word_document_server.utils.text_safety import reject_control_chars
+
+    def _insert_at_target(doc, target_para, para_list, pos, res_style) -> int:
+        count_ins = 0
+        if pos == "after":
+            doc_end = getattr(getattr(doc, "Content", None), "End", None)
+            t_end = getattr(target_para.Range, "End", None)
+            if isinstance(doc_end, int) and isinstance(t_end, int) and t_end >= doc_end:
+                rng = target_para.Range.Duplicate
+                rng.Collapse(0)  # wdCollapseEnd
+                for para_text in para_list:
+                    rng.InsertParagraphAfter()
+                    rng.Collapse(0)
+                    rng.InsertBefore(para_text)
+                    try:
+                        rng.Style = res_style
+                    except Exception:
+                        pass
+                    rng.Collapse(0)
+                    count_ins += 1
+            else:
+                ins_pos = t_end
+                for para_text in para_list:
+                    rng = doc.Range(ins_pos, ins_pos)
+                    rng.InsertAfter(f"{para_text}\r")
+                    try:
+                        rng.Style = res_style
+                    except Exception:
+                        pass
+                    ins_pos = rng.End
+                    count_ins += 1
+        else:  # "before" — insert in forward order using advancing insertion offset
+            ins_pos = target_para.Range.Start
+            for para_text in para_list:
+                rng = doc.Range(ins_pos, ins_pos)
+                rng.InsertParagraphBefore()
+                rng.Collapse(1)  # wdCollapseStart
+                rng.InsertAfter(para_text)
+                try:
+                    rng.Style = res_style
+                except Exception:
+                    pass
+                ins_pos = rng.Paragraphs(1).Range.End
+                count_ins += 1
+        return count_ins
+
+    if operations is not None:
+        if not isinstance(operations, list) or not operations:
+            return json.dumps({"error": "operations must be a non-empty list of dicts"})
+        try:
+            from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+            app = get_word_app()
+            doc = find_document(app, filename)
+            total_paras = doc.Paragraphs.Count
+
+            validated = []
+            invalid = []
+            for orig_idx, op in enumerate(operations):
+                if not isinstance(op, dict):
+                    invalid.append({"operation_index": orig_idx, "error": "operation must be a dict"})
+                    continue
+                op_paras = op.get("paragraphs")
+                if not op_paras or not isinstance(op_paras, list):
+                    invalid.append({"operation_index": orig_idx, "error": "paragraphs must be a non-empty list of strings"})
+                    continue
+                try:
+                    for pi, ptxt in enumerate(op_paras):
+                        reject_control_chars(f"operations[{orig_idx}].paragraphs[{pi}]", ptxt)
+                except ValueError as e:
+                    invalid.append({"operation_index": orig_idx, "error": str(e)})
+                    continue
+                op_pos = op.get("position", position)
+                if op_pos not in ("before", "after"):
+                    invalid.append({"operation_index": orig_idx, "error": f"position must be 'before' or 'after', got '{op_pos}'"})
+                    continue
+                op_base = op.get("index_base", index_base)
+                if op_base not in (0, 1):
+                    invalid.append({"operation_index": orig_idx, "error": f"index_base must be 0 or 1, got '{op_base}'"})
+                    continue
+                t_idx = op.get("target_paragraph_index")
+                if not isinstance(t_idx, int) or isinstance(t_idx, bool):
+                    invalid.append({"operation_index": orig_idx, "error": "target_paragraph_index must be an integer"})
+                    continue
+                com_idx = t_idx if op_base == 1 else t_idx + 1
+                if com_idx < 1 or com_idx > total_paras:
+                    valid_range = f"1-{total_paras}" if op_base == 1 else f"0-{total_paras - 1}"
+                    invalid.append({
+                        "operation_index": orig_idx,
+                        "error": f"target_paragraph_index {t_idx} out of range ({valid_range})",
+                    })
+                    continue
+                op_style = op.get("style", style) or "Normal"
+                validated.append((orig_idx, com_idx, t_idx, op_pos, op_style, op_paras))
+
+            if invalid:
+                return json.dumps({
+                    "error": "One or more batch insert operations are invalid; no changes were made.",
+                    "invalid_operations": invalid,
+                }, ensure_ascii=False)
+
+            # Higher index first; at same index run "after" before "before"; preserve input order via -orig_idx
+            validated.sort(key=lambda item: (-item[1], 0 if item[3] == "after" else 1, -item[0]))
+
+            total_inserted = 0
+            results = []
+            prev_screen = getattr(app, "ScreenUpdating", None)
+            with undo_record(app, "MCP: Batch Insert Paragraphs", doc):
+                prev_tracking = doc.TrackRevisions
+                prev_author = None
+                if suppress_screen_update:
+                    try:
+                        app.ScreenUpdating = False
+                    except Exception:
+                        pass
+                if track_changes:
+                    doc.TrackRevisions = True
+                    prev_author = set_author(app, DEFAULT_AUTHOR)
+                try:
+                    for orig_idx, com_idx, t_idx, op_pos, op_style, op_paras in validated:
+                        target_para = doc.Paragraphs(com_idx)
+                        ins_count = _insert_at_target(doc, target_para, op_paras, op_pos, op_style)
+                        total_inserted += ins_count
+                        results.append({
+                            "operation_index": orig_idx,
+                            "target_paragraph_index": t_idx,
+                            "position": op_pos,
+                            "style": op_style,
+                            "paragraphs_inserted": ins_count,
+                        })
+                finally:
+                    doc.TrackRevisions = prev_tracking
+                    if track_changes:
+                        restore_author(app, prev_author)
+                    if suppress_screen_update:
+                        try:
+                            app.ScreenUpdating = prev_screen if isinstance(prev_screen, bool) else True
+                        except Exception:
+                            pass
+
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "operations_executed": len(results),
+                "paragraphs_inserted": total_inserted,
+                "results": results,
+                "tracked": track_changes,
+            }, ensure_ascii=False)
+        except Exception as e:
+            return format_error_json(e, context="word_live_insert_paragraphs")
 
     if not paragraphs or not isinstance(paragraphs, list):
         return json.dumps({"error": "paragraphs must be a non-empty list of strings"})
@@ -1378,14 +1829,7 @@ async def word_live_insert_paragraphs(
     if target_text is not None and target_paragraph_index is not None:
         return json.dumps({"error": "Provide target_text or target_paragraph_index, not both"})
 
-    if position not in ("before", "after"):
-        return json.dumps({"error": f"position must be 'before' or 'after', got '{position}'"})
-
-    if index_base not in (0, 1):
-        return json.dumps({"error": f"index_base must be 0 or 1, got '{index_base}'"})
-
     # Same control-byte guard as insert_text (\x07 etc. corrupt the document).
-    from word_document_server.utils.text_safety import reject_control_chars
     try:
         for i, para_text in enumerate(paragraphs):
             reject_control_chars(f"paragraphs[{i}]", para_text)
@@ -1430,48 +1874,7 @@ async def word_live_insert_paragraphs(
                 prev_author = set_author(app, DEFAULT_AUTHOR)
 
             try:
-                inserted = 0
-
-                if position == "after":
-                    doc_end = getattr(getattr(doc, "Content", None), "End", None)
-                    t_end = getattr(target_para.Range, "End", None)
-                    if isinstance(doc_end, int) and isinstance(t_end, int) and t_end >= doc_end:
-                        rng = target_para.Range.Duplicate
-                        rng.Collapse(0)  # wdCollapseEnd
-                        for para_text in paragraphs:
-                            rng.InsertParagraphAfter()
-                            rng.Collapse(0)
-                            rng.InsertBefore(para_text)
-                            try:
-                                rng.Style = resolved_style
-                            except Exception:
-                                pass
-                            rng.Collapse(0)
-                            inserted += 1
-                    else:
-                        ins_pos = t_end
-                        for para_text in paragraphs:
-                            rng = doc.Range(ins_pos, ins_pos)
-                            rng.InsertAfter(f"{para_text}\r")
-                            try:
-                                rng.Style = resolved_style
-                            except Exception:
-                                pass
-                            ins_pos = rng.End
-                            inserted += 1
-                else:  # "before" — insert in forward order using advancing insertion offset
-                    ins_pos = target_para.Range.Start
-                    for para_text in paragraphs:
-                        rng = doc.Range(ins_pos, ins_pos)
-                        rng.InsertParagraphBefore()
-                        rng.Collapse(1)  # wdCollapseStart
-                        rng.InsertAfter(para_text)
-                        try:
-                            rng.Style = resolved_style
-                        except Exception:
-                            pass
-                        ins_pos = rng.Paragraphs(1).Range.End
-                        inserted += 1
+                inserted = _insert_at_target(doc, target_para, paragraphs, position, resolved_style)
             finally:
                 doc.TrackRevisions = prev_tracking
                 if track_changes:
@@ -1947,17 +2350,31 @@ async def word_live_delete_text(
     start: int = None,
     end: int = None,
     track_changes: bool = False,
+    operations: Optional[List[Dict[str, Any]]] = None,
+    paragraph_indices: Optional[List[int]] = None,
+    suppress_screen_update: bool = True,
 ) -> str:
-    """Delete text from an open Word document.
+    """[Requires Word open — Windows or macOS] Delete text or full paragraphs from an open Word document.
+
+    In single-range mode, deletes characters between ``start`` and ``end``. On Windows, also supports
+    batch deletion via ``operations`` (list of ``{"start": int, "end": int}`` dicts) and/or
+    ``paragraph_indices`` (list of 1-based paragraph indices to remove completely, including ``\\r``).
+    In batch mode, all ranges are validated and resolved up front, overlapping ranges are merged,
+    deletions are executed from highest offset to lowest inside a single undo record with screen
+    updates suppressed, and the final paragraph mark of the document is protected from deletion.
 
     Args:
-        filename: Document name or path.
-        start: Start character position.
-        end: End character position.
+        filename: Document name or path (None = active document).
+        start: Start character position (single-range mode).
+        end: End character position (single-range mode).
         track_changes: Track deletion as a revision.
+        operations: Optional list of ``{"start": int, "end": int}`` range dicts for batch deletion (Windows).
+        paragraph_indices: Optional list of 1-based paragraph indices to delete completely (Windows).
+        suppress_screen_update: If True, temporarily sets ``app.ScreenUpdating = False`` during batch
+            deletion and restores it in a ``finally`` block.
 
     Returns:
-        JSON with deleted text info.
+        JSON with deleted text/range summary, plus ``skipped`` and ``warnings`` in batch mode when applicable.
     """
     if _MAC_AVAILABLE:
         from word_document_server.core.word_mac import mac_delete_text
@@ -1965,6 +2382,139 @@ async def word_live_delete_text(
 
     if sys.platform != "win32":
         return json.dumps({"error": "Live editing is only available on Windows"})
+
+    if operations is not None or paragraph_indices is not None:
+        if operations is not None and not isinstance(operations, list):
+            return json.dumps({"error": "operations must be a list of {'start': int, 'end': int} dicts"})
+        if paragraph_indices is not None and not isinstance(paragraph_indices, list):
+            return json.dumps({"error": "paragraph_indices must be a list of 1-based integers"})
+        if not operations and not paragraph_indices:
+            return json.dumps({"error": "Provide non-empty operations and/or paragraph_indices"})
+
+        try:
+            from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+            app = get_word_app()
+            doc = find_document(app, filename)
+            total_paras = doc.Paragraphs.Count
+            doc_end = getattr(getattr(doc, "Content", None), "End", 0)
+
+            # Validate every input before reading/mutating document ranges
+            invalid = []
+            for i, op in enumerate(operations or []):
+                if not isinstance(op, dict):
+                    invalid.append({"operation_index": i, "error": "operation must be a dict"})
+                    continue
+                s, e = op.get("start"), op.get("end")
+                if not isinstance(s, int) or isinstance(s, bool) or not isinstance(e, int) or isinstance(e, bool):
+                    invalid.append({"operation_index": i, "error": "start and end must be integers"})
+                    continue
+                if s < 0 or e <= s:
+                    invalid.append({"operation_index": i, "error": f"invalid range {s}-{e} (require 0 <= start < end)"})
+            for i, p_idx in enumerate(paragraph_indices or []):
+                if not isinstance(p_idx, int) or isinstance(p_idx, bool) or p_idx < 1 or p_idx > total_paras:
+                    invalid.append({
+                        "paragraph_index_pos": i,
+                        "error": f"paragraph_index {p_idx} out of range (1-{total_paras})",
+                    })
+            if invalid:
+                return json.dumps({
+                    "error": "One or more delete targets are invalid; no changes were made.",
+                    "invalid_targets": invalid,
+                }, ensure_ascii=False)
+
+            raw_ranges: List[tuple[int, int]] = []
+            skipped = []
+            warnings: List[str] = []
+            seen_paras = set()
+
+            for p_idx in (paragraph_indices or []):
+                if p_idx in seen_paras:
+                    continue
+                seen_paras.add(p_idx)
+                p_rng = doc.Paragraphs(p_idx).Range
+                p_start, p_end = int(p_rng.Start), int(p_rng.End)
+                if p_idx == total_paras or (isinstance(doc_end, int) and doc_end > 0 and p_end >= doc_end):
+                    msg = "Cannot delete the final paragraph mark of the document in Word COM."
+                    skipped.append({"paragraph_index": p_idx, "range": f"{p_start}-{p_end}", "reason": msg})
+                    warnings.append(f"Skipped paragraph {p_idx}: {msg}")
+                    continue
+                if p_start < p_end:
+                    raw_ranges.append((p_start, p_end))
+
+            for op in (operations or []):
+                op_start, op_end = int(op["start"]), int(op["end"])
+                if isinstance(doc_end, int) and doc_end > 0 and op_end >= doc_end:
+                    if op_start >= doc_end - 1:
+                        msg = "Cannot delete the final paragraph mark of the document in Word COM."
+                        skipped.append({"range": f"{op_start}-{op_end}", "reason": msg})
+                        warnings.append(f"Skipped range {op_start}-{op_end}: {msg}")
+                        continue
+                    clamped_end = doc_end - 1
+                    warnings.append(
+                        f"Clamped range {op_start}-{op_end} to {op_start}-{clamped_end} "
+                        "to preserve the final paragraph mark."
+                    )
+                    op_end = clamped_end
+                if op_start < op_end:
+                    raw_ranges.append((op_start, op_end))
+
+            # Sort ascending and merge overlapping/touching ranges
+            merged: List[List[int]] = []
+            for s, e in sorted(raw_ranges):
+                if merged and s <= merged[-1][1]:
+                    if e > merged[-1][1]:
+                        merged[-1][1] = e
+                else:
+                    merged.append([s, e])
+
+            deleted_ranges = []
+            prev_screen = getattr(app, "ScreenUpdating", None)
+            with undo_record(app, "MCP: Batch Delete Text", doc):
+                prev_tracking = doc.TrackRevisions
+                prev_author = None
+                if suppress_screen_update:
+                    try:
+                        app.ScreenUpdating = False
+                    except Exception:
+                        pass
+                if track_changes:
+                    doc.TrackRevisions = True
+                    prev_author = set_author(app, DEFAULT_AUTHOR)
+                try:
+                    for s, e in reversed(merged):
+                        for ti in range(doc.Tables.Count, 0, -1):
+                            tbl = doc.Tables(ti)
+                            if tbl.Range.Start >= s and tbl.Range.End <= e:
+                                tbl.Delete()
+                        cur_doc_end = getattr(getattr(doc, "Content", None), "End", e)
+                        rng = doc.Range(s, min(e, cur_doc_end))
+                        if rng.Start < rng.End:
+                            rng.Delete()
+                            deleted_ranges.append(f"{s}-{e}")
+                finally:
+                    if track_changes:
+                        doc.TrackRevisions = prev_tracking
+                        restore_author(app, prev_author)
+                    if suppress_screen_update:
+                        try:
+                            app.ScreenUpdating = prev_screen if isinstance(prev_screen, bool) else True
+                        except Exception:
+                            pass
+
+            res = {
+                "success": True,
+                "document": doc.Name,
+                "ranges_deleted": len(deleted_ranges),
+                "deleted_ranges": deleted_ranges,
+                "skipped": skipped,
+                "tracked": track_changes,
+            }
+            if warnings:
+                res["warnings"] = warnings
+            return json.dumps(res, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"error": describe_error(e)})
 
     if start is None or end is None:
         return json.dumps(
@@ -4342,9 +4892,6 @@ async def word_live_manage_style(
 
     except Exception as e:
         return json.dumps({"error": describe_error(e)})
-
-
-_PT_PER_CM = 72.0 / 2.54
 
 
 def _resolve_target_range(app, doc, paragraph_index: Optional[int] = None, target_text: Optional[str] = None, collapse_end: bool = True):

@@ -1096,10 +1096,12 @@ def _register_all_tools():
         use_wildcards: bool = False,
         replace_all: bool = True,
         track_changes: bool = False,
+        delete_empty_paragraph: bool = False,
     ):
         return live_tools.word_live_replace_text(
             filename, find_text, replace_text, match_case,
             match_whole_word, use_wildcards, replace_all, track_changes,
+            delete_empty_paragraph,
         )
 
     @mcp.tool(
@@ -1118,10 +1120,13 @@ def _register_all_tools():
         style: str = None,
         track_changes: bool = False,
         index_base: int = 1,
+        operations: Optional[List[Dict[str, Any]]] = None,
+        suppress_screen_update: bool = True,
     ):
         return live_tools.word_live_insert_paragraphs(
             filename, paragraphs, target_text, target_paragraph_index,
             position, style, track_changes, index_base,
+            operations, suppress_screen_update,
         )
 
     @mcp.tool(
@@ -1232,17 +1237,20 @@ def _register_all_tools():
             title="Word Live Delete Text",
             destructiveHint=True,
         ),
+        description=live_tools.word_live_delete_text.__doc__,
     )
     def word_live_delete_text(
         filename: str = None,
         start: int = None,
         end: int = None,
         track_changes: bool = False,
+        operations: Optional[List[Dict[str, Any]]] = None,
+        paragraph_indices: Optional[List[int]] = None,
+        suppress_screen_update: bool = True,
     ):
-        """[Requires Word open — Windows or macOS] Delete text from a Word document open in Word.
-        Specify start/end character positions. Requires Word running."""
         return live_tools.word_live_delete_text(
-            filename, start, end, track_changes
+            filename, start, end, track_changes,
+            operations, paragraph_indices, suppress_screen_update,
         )
 
     @mcp.tool(
@@ -1267,12 +1275,16 @@ def _register_all_tools():
         track_changes: bool = False,
         font_color: str = None,
         outline_numbered: bool = True,
+        number_position_cm: Optional[float] = None,
+        text_position_cm: Optional[float] = None,
+        trailing_character: Optional[str] = None,
     ):
         return live_tools.word_live_apply_list(
             filename, start_paragraph, end_paragraph, list_type,
             level, remove, continue_previous, number_format,
             number_style, start_at, level_map, track_changes,
             font_color, outline_numbered,
+            number_position_cm, text_position_cm, trailing_character,
         )
 
     @mcp.tool(
@@ -1308,6 +1320,16 @@ def _register_all_tools():
         h3_space_before: Optional[float] = None,
         h3_space_after: Optional[float] = None,
         trailing_character: str = "tab",
+        h1_number_style: Optional[str] = None,
+        h2_number_style: Optional[str] = None,
+        h3_number_style: Optional[str] = None,
+        h1_number_position_cm: Optional[float] = None,
+        h1_text_position_cm: Optional[float] = None,
+        h2_number_position_cm: Optional[float] = None,
+        h2_text_position_cm: Optional[float] = None,
+        h3_number_position_cm: Optional[float] = None,
+        h3_text_position_cm: Optional[float] = None,
+        strip_letter_prefixes: Optional[bool] = None,
     ):
         return live_tools.word_live_setup_heading_numbering(
             filename, h1_paragraphs, h2_paragraphs, heading_map,
@@ -1318,6 +1340,11 @@ def _register_all_tools():
             line_spacing,
             h3_paragraphs, h3_number_format, h3_font_size, h3_bold,
             h3_space_before, h3_space_after, trailing_character,
+            h1_number_style, h2_number_style, h3_number_style,
+            h1_number_position_cm, h1_text_position_cm,
+            h2_number_position_cm, h2_text_position_cm,
+            h3_number_position_cm, h3_text_position_cm,
+            strip_letter_prefixes,
         )
 
     # --- Live read tools (Windows or macOS, requires Word running) ---
@@ -1385,11 +1412,12 @@ def _register_all_tools():
         include_table_info: bool = False,
         exclude_tables: bool = False,
         styles: Optional[List[str]] = None,
+        compact: bool = False,
     ):
         return live_read_tools.word_live_get_paragraph_format(
             filename, start_paragraph, end_paragraph, include_runs,
             fields, omit_defaults, text_preview_chars, include_table_info,
-            exclude_tables, styles,
+            exclude_tables, styles, compact,
         )
 
     @mcp.tool(
