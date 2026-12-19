@@ -169,7 +169,7 @@ These work on Windows, macOS, and Linux using python-docx. The document file mus
 
 These require Microsoft Word to be running, on Windows (COM automation) or macOS (JXA). They operate on documents **currently open in Word**. On Windows, every tool call is a single Ctrl+Z entry in Word's undo stack.
 
-32 of the 55 live tools work on macOS. These 23 are **Windows only**: `word_live_insert_paragraphs`, `word_live_format_table`, `word_live_insert_image`, `word_live_insert_cross_reference`, `word_live_list_cross_reference_items`, `word_live_insert_equation`, `word_live_manage_equations`, `word_live_insert_caption`, `word_live_update_fields`, `word_live_insert_toc`, `word_live_manage_style`, `word_live_manage_images`, `word_live_manage_footnotes`, `word_live_manage_hyperlinks`, `word_live_manage_shapes`, `word_live_manage_sections`, `word_live_get_diff`, `word_live_snapshot_status`, `word_live_get_undo_history`, `word_live_set_core_properties`, `word_live_reply_to_comment`, `word_live_resolve_comment`, `word_live_add_watermark`.
+32 of the 56 live tools work on macOS. These 24 are **Windows only**: `word_live_insert_paragraphs`, `word_live_format_table`, `word_live_insert_image`, `word_live_insert_cross_reference`, `word_live_list_cross_reference_items`, `word_live_insert_equation`, `word_live_manage_equations`, `word_live_insert_caption`, `word_live_update_fields`, `word_live_insert_toc`, `word_live_manage_style`, `word_live_manage_images`, `word_live_manage_footnotes`, `word_live_manage_hyperlinks`, `word_live_manage_shapes`, `word_live_manage_sections`, `word_live_audit_document`, `word_live_get_diff`, `word_live_snapshot_status`, `word_live_get_undo_history`, `word_live_set_core_properties`, `word_live_reply_to_comment`, `word_live_resolve_comment`, `word_live_add_watermark`.
 
 <details open>
 <summary><b>Editing</b></summary>
@@ -193,7 +193,7 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 | `word_live_update_fields` | Refresh all document fields, `StoryRanges`, shapes, TOCs, and Tables of Figures |
 | `word_live_insert_toc` | Insert, list, delete, or replace a Table of Contents, List of Figures, or List of Tables |
 | `word_live_manage_style` | List, inspect, create, update, or safely delete Word styles (`outline_level`, `tab_stops`, numbering layout) |
-| `word_live_manage_images` | List, resize (`cm`/`pt`), or delete inline and floating picture shapes |
+| `word_live_manage_images` | List (with DPI/crop/wrap/alt), resize, crop (cm/percent/`trim_whitespace`), `set_layout` (inline/floating/alignment/`z_order`), replace, reset, `set_alt_text`, or delete images |
 | `word_live_manage_footnotes` | List, add, update, or delete footnotes in real time |
 | `word_live_manage_hyperlinks` | List, add, update, or delete external and internal hyperlinks |
 | `word_live_manage_shapes` | List, extract text from, or delete floating shapes and textboxes (`shape_index` / `shape_indices`) |
@@ -215,12 +215,13 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 | `word_live_get_diff` | Compare current document against snapshot — returns only changed paragraphs |
 | `word_live_snapshot_status` | Check snapshot existence and age |
 | `word_live_get_page_text` | Get text from specific page(s) with char offsets for chaining |
-| `word_live_get_paragraph_format` | Inspect paragraph formatting (font, spacing, ruler indents, deduplicated `tab_stops`, `list_type`, `compact`, `exclude_tables`/`styles` filters) |
+| `word_live_audit_document` | Fast in-memory `WordOpenXML` audit: sections, fonts, non-black colors, table widths/`tblHeader`, images/crops, and layout warnings |
+| `word_live_get_paragraph_format` | Inspect paragraph formatting (`WordOpenXML` fast-path with COM fallback, font, spacing, ruler indents, deduplicated `tab_stops`, `list_type`, `compact`, `exclude_tables`/`styles` filters) |
 | `word_live_get_info` | Get document metadata (pages, words, sections) |
 | `word_live_find_text` | Find text with context (`search_text` or `find_text` alias); supports wildcards |
 | `word_live_get_undo_history` | List undo stack entries |
 | `word_live_list_cross_reference_items` | List available cross-reference targets (headings, bookmarks, figures, tables) with indices |
-| `word_live_diagnose_layout` | Scan for layout problems (keep_with_next chains, style misuse, break issues) |
+| `word_live_diagnose_layout` | Scan for layout problems (`WordOpenXML` fast-path with COM fallback; skips `TOC Heading` for `page_break_before_misuse`) |
 
 </details>
 

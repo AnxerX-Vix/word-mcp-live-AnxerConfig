@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-19
+
+### Added
+- **`word_live_audit_document` (new live tool, total 131 / 56 live):** Reads Flat-OPC XML directly from `doc.WordOpenXML` via `lxml` (no disk access, safe for unsaved and SharePoint/OneDrive files) and returns compact summaries for sections, fonts/sizes, non-black text/shading/highlight colors, tables (widths, `exceeds_content_width`, `tblHeader`, borders), images (inline/floating, dimensions, crop, `exceeds_content_width`), and quick warnings.
+- **Shared Flat-OPC XML helper (`word_document_server/core/word_xml.py`):** Reusable `lxml` parser for `WordOpenXML` parts, `styles.xml` inheritance (`basedOn`), `numbering.xml`, sections, body paragraphs, and embedded `<pkg:binaryData>` images.
+- **`word_live_manage_images` Stage A actions:** Upgraded `action="list"` (original size, `crop_pt`/`crop_cm`, `rotation_deg`, `wrap_type`, `title`, `alt_text`, `dpi_approx`, `exceeds_content_width`) and added `crop` (cm, percent 0–90, and non-destructive `trim_whitespace` via Pillow), `set_layout` (wrap/alignment/position/`z_order` with automatic inline <-> floating conversion returning `converted`, `is_inline`, and `new_image_index`), `replace`, `reset` (optional `reset_size`), and `set_alt_text`.
+
+### Changed
+- **`word_live_diagnose_layout`:** Added single-IPC `WordOpenXML` fast-path (`engine="xml"`) with automatic COM fallback (`engine="com_fallback"`), and excluded `TOC Heading` paragraphs from `page_break_before_misuse` in both paths.
+- **`word_live_get_paragraph_format`:** Added `use_xml_fast_path: bool = True` (`engine="xml"` with `styles.xml` inheritance and strict parity check against `doc.Paragraphs.Count`), automatically falling back to COM (`engine="com_fallback"`) when `include_runs=True`, live-only fields (`list_string`, `char_start`, `char_end`) are requested, or XML is unavailable.
+
 ## [2.3.1] - 2026-12-19
 
 ### Added

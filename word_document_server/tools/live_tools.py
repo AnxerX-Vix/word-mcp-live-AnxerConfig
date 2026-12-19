@@ -4952,32 +4952,223 @@ async def word_live_manage_images(
     width_cm: Optional[float] = None,
     height_cm: Optional[float] = None,
     lock_aspect_ratio: bool = True,
+    crop_left_cm: Optional[float] = None,
+    crop_right_cm: Optional[float] = None,
+    crop_top_cm: Optional[float] = None,
+    crop_bottom_cm: Optional[float] = None,
+    crop_percent: Optional[Dict[str, float]] = None,
+    trim_whitespace: bool = False,
+    whitespace_tolerance: int = 10,
+    wrap_type: Optional[str] = None,
+    alignment: Optional[str] = None,
+    left_cm: Optional[float] = None,
+    top_cm: Optional[float] = None,
+    relative_to: Optional[str] = None,
+    z_order: Optional[str] = None,
+    image_path: Optional[str] = None,
+    keep_size: bool = True,
+    reset_size: bool = False,
+    title: Optional[str] = None,
+    alt_text: Optional[str] = None,
 ) -> str:
-    """[Windows only] List, resize, or delete inline and floating picture shapes in an open Word document."""
+    """[Windows only] Inspect, resize, crop, lay out, replace, reset, annotate, or delete images in an open Word document.
+
+    Operates on both inline pictures (``doc.InlineShapes`` of picture/linked-picture type) and
+    floating picture shapes (``doc.Shapes`` of picture/linked-picture type) using a unified
+    1-based index (all inline images first, then floating images). All mutating actions run
+    inside a single Word ``undo_record``.
+
+    Args:
+        filename: Document name or path (None = active document).
+        action: Operation to perform:
+            - "list": Return metadata per image including original size, crop values, rotation,
+              wrap type, title/alt text, approximate DPI (when bytes are readable), and
+              ``exceeds_content_width``.
+            - "resize": Resize the target image by ``width_cm`` and/or ``height_cm``.
+            - "delete": Remove the target image.
+            - "crop": Apply non-destructive cropping via ``PictureFormat.Crop*`` (points relative
+              to the uncropped original size) from ``crop_*_cm``, ``crop_percent`` (0-90 per side),
+              or automatic ``trim_whitespace=True`` using Pillow on in-memory ``WordOpenXML`` bytes.
+            - "set_layout": Configure wrap type (``"inline"``, ``"square"``, ``"tight"``,
+              ``"through"``, ``"top_bottom"``, ``"behind"``, ``"in_front"``), alignment
+              (``"left"``, ``"center"``, ``"right"``), floating position (``left_cm``, ``top_cm``,
+              ``relative_to``), and ``z_order``. Automatically converts inline <-> floating and
+              returns ``converted``, ``is_inline``, and ``new_image_index``.
+            - "replace": Replace the image source from ``image_path`` while preserving dimensions
+              (when ``keep_size=True`` and ``width_cm`` is omitted), wrap type/position (floating),
+              and ``Title``/``AlternativeText``.
+            - "reset": Reset crop to 0, brightness/contrast to 0.5, and color type to automatic;
+              when ``reset_size=True``, resets scale back to 100% original dimensions.
+            - "set_alt_text": Set ``Title`` and/or ``AlternativeText`` metadata.
+        image_index: 1-based image index from ``action="list"`` (unused by "list").
+        width_cm: Target width in centimeters (``resize`` and optional override for ``replace``).
+        height_cm: Target height in centimeters (``resize``).
+        lock_aspect_ratio: Preserve aspect ratio when resizing (default True).
+        crop_left_cm: Left crop in centimeters relative to original image size (``crop``).
+        crop_right_cm: Right crop in centimeters relative to original image size (``crop``).
+        crop_top_cm: Top crop in centimeters relative to original image size (``crop``).
+        crop_bottom_cm: Bottom crop in centimeters relative to original image size (``crop``).
+        crop_percent: Optional dict ``{"left", "right", "top", "bottom"}`` with percentages 0-90 (``crop``).
+        trim_whitespace: Auto-detect and crop surrounding white borders non-destructively (``crop``).
+        whitespace_tolerance: Channel difference tolerance (0-60, default 10) for ``trim_whitespace``.
+        wrap_type: Wrap mode for ``set_layout`` (``"inline"``, ``"square"``, ``"tight"``, ``"through"``,
+            ``"top_bottom"``, ``"behind"``, ``"in_front"``).
+        alignment: Horizontal alignment for ``set_layout`` (``"left"``, ``"center"``, ``"right"``).
+        left_cm: Floating horizontal offset in centimeters (``set_layout``).
+        top_cm: Floating vertical offset in centimeters (``set_layout``).
+        relative_to: Floating anchor basis (``"margin"``, ``"page"``, ``"column"``, ``"paragraph"``).
+        z_order: Stacking command (``"bring_to_front"``, ``"send_to_back"``, ``"bring_forward"``, ``"send_backward"``).
+        image_path: Local path to replacement image file (required for ``replace``).
+        keep_size: Preserve previous width/height on ``replace`` when ``width_cm`` is omitted (default True).
+        reset_size: Restore 100% original scale on ``reset`` (default False).
+        title: Image title metadata for ``set_alt_text``.
+        alt_text: Image alternative text metadata for ``set_alt_text``.
+
+    Returns:
+        JSON payload with image metadata or mutation confirmation (including ``new_image_index``
+        when layout conversion or replacement shifts unified indices).
+    """
     if _MAC_AVAILABLE:
         return json.dumps({"error": "word_live_manage_images is not yet implemented on macOS"})
     if sys.platform != "win32":
         return json.dumps({"error": "Live editing is only available on Windows"})
 
+    valid_actions = ("list", "resize", "delete", "crop", "set_layout", "replace", "reset", "set_alt_text")
     act = (action or "list").lower()
-    if act not in ("list", "resize", "delete"):
-        return json.dumps({"error": f"Invalid action '{action}'. Use: list, resize, delete"})
+    if act not in valid_actions:
+        return json.dumps({"error": f"Invalid action '{action}'. Use: {', '.join(valid_actions)}"})
     if act == "resize" and width_cm is None and height_cm is None:
         return json.dumps({"error": "Provide width_cm and/or height_cm for action='resize'"})
+    if act == "set_alt_text" and title is None and alt_text is None:
+        return json.dumps({"error": "Provide title and/or alt_text for action='set_alt_text'"})
+    if act == "replace":
+        if not image_path or not isinstance(image_path, str):
+            return json.dumps({"error": "image_path is required for action='replace'"})
+        if not os.path.isfile(image_path):
+            return json.dumps({"error": f"Replacement image file not found: {image_path}"})
+    if act == "crop" and trim_whitespace and not (0 <= int(whitespace_tolerance) <= 60):
+        return json.dumps({"error": "whitespace_tolerance must be between 0 and 60"})
+
+    wrap_to_wd = {
+        "inline": -1,
+        "square": 0,
+        "tight": 1,
+        "through": 2,
+        "in_front": 3,
+        "top_bottom": 4,
+        "behind": 5,
+    }
+    wd_to_wrap = {0: "square", 1: "tight", 2: "through", 3: "in_front", 4: "top_bottom", 5: "behind"}
+    rel_to_wd = {"margin": 0, "page": 1, "column": 2, "paragraph": 2}
+    z_to_cmd = {"bring_to_front": 0, "send_to_back": 1, "bring_forward": 2, "send_backward": 3}
+    align_to_wd = {"left": 0, "center": 1, "right": 2}
+
+    if wrap_type is not None and wrap_type.lower() not in wrap_to_wd:
+        return json.dumps({"error": f"Invalid wrap_type '{wrap_type}'. Use: {', '.join(wrap_to_wd)}"})
+    if alignment is not None and alignment.lower() not in align_to_wd:
+        return json.dumps({"error": f"Invalid alignment '{alignment}'. Use: left, center, right"})
+    if relative_to is not None and relative_to.lower() not in rel_to_wd:
+        return json.dumps({"error": f"Invalid relative_to '{relative_to}'. Use: {', '.join(rel_to_wd)}"})
+    if z_order is not None and z_order.lower() not in z_to_cmd:
+        return json.dumps({"error": f"Invalid z_order '{z_order}'. Use: {', '.join(z_to_cmd)}"})
+
+    def _safe_float(val, default: float = 0.0) -> float:
+        return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else default
+
+    def _safe_str(val) -> str:
+        return val if isinstance(val, str) else ""
+
+    def _collect_images(doc_obj):
+        items = []
+        for ishp in doc_obj.InlineShapes:
+            if getattr(ishp, "Type", 3) in (3, 4):  # wdInlineShapePicture / LinkedPicture
+                items.append(("inline", ishp))
+        for shp in doc_obj.Shapes:
+            if getattr(shp, "Type", None) in (11, 13):  # msoLinkedPicture / msoPicture
+                items.append(("floating", shp))
+        return items
+
+    def _find_index(doc_obj, target_obj, fallback_idx: int) -> int:
+        cur_images = _collect_images(doc_obj)
+        for i, (_, candidate) in enumerate(cur_images, 1):
+            if candidate is target_obj:
+                return i
+        target_name = _safe_str(getattr(target_obj, "Name", None))
+        if target_name:
+            for i, (_, candidate) in enumerate(cur_images, 1):
+                if _safe_str(getattr(candidate, "Name", None)) == target_name:
+                    return i
+        return min(max(1, fallback_idx), max(1, len(cur_images)))
+
+    def _get_crops_pt(obj) -> Dict[str, float]:
+        pf = getattr(obj, "PictureFormat", None)
+        if pf is None:
+            return {"left": 0.0, "right": 0.0, "top": 0.0, "bottom": 0.0}
+        return {
+            "left": round(_safe_float(getattr(pf, "CropLeft", 0.0)), 2),
+            "right": round(_safe_float(getattr(pf, "CropRight", 0.0)), 2),
+            "top": round(_safe_float(getattr(pf, "CropTop", 0.0)), 2),
+            "bottom": round(_safe_float(getattr(pf, "CropBottom", 0.0)), 2),
+        }
+
+    def _get_original_size_pt(obj, kind: str) -> tuple[float, float]:
+        w_pt = _safe_float(getattr(obj, "Width", 0.0))
+        h_pt = _safe_float(getattr(obj, "Height", 0.0))
+        crops = _get_crops_pt(obj)
+        base_w, base_h = w_pt, h_pt
+        if kind == "inline":
+            sw = _safe_float(getattr(obj, "ScaleWidth", 0.0))
+            sh = _safe_float(getattr(obj, "ScaleHeight", 0.0))
+            if sw > 0:
+                base_w = w_pt / (sw / 100.0)
+            if sh > 0:
+                base_h = h_pt / (sh / 100.0)
+        return (base_w + crops["left"] + crops["right"], base_h + crops["top"] + crops["bottom"])
+
+    def _get_content_width_pt(doc_obj, obj, kind: str) -> Optional[float]:
+        try:
+            rng = obj.Range if kind == "inline" else obj.Anchor
+            sec = rng.Sections(1)
+            ps = sec.PageSetup
+        except Exception:
+            try:
+                ps = doc_obj.Sections(1).PageSetup
+            except Exception:
+                return None
+        pw = _safe_float(getattr(ps, "PageWidth", 0.0))
+        ml = _safe_float(getattr(ps, "LeftMargin", 0.0))
+        mr = _safe_float(getattr(ps, "RightMargin", 0.0))
+        cw = pw - ml - mr
+        return cw if cw > 0 else None
+
+    def _extract_image_bytes(obj, kind: str) -> Optional[bytes]:
+        try:
+            from word_document_server.core.word_xml import extract_binary_images
+
+            rng = obj.Range if kind == "inline" else obj.Anchor
+            xml_str = getattr(rng, "WordOpenXML", None)
+            if not isinstance(xml_str, str):
+                return None
+            blobs = extract_binary_images(xml_str)
+            return blobs[0] if blobs else None
+        except Exception:
+            return None
+
+    def _get_wrap_name(obj, kind: str) -> str:
+        if kind == "inline":
+            return "inline"
+        try:
+            wt = getattr(obj.WrapFormat, "Type", None)
+            return wd_to_wrap.get(wt, "floating")
+        except Exception:
+            return "floating"
 
     try:
         from word_document_server.core.word_com import get_word_app, find_document, undo_record
 
         app = get_word_app()
         doc = find_document(app, filename)
-
-        images = []
-        for ishp in doc.InlineShapes:
-            if getattr(ishp, "Type", 3) in (3, 4):  # wdInlineShapePicture / LinkedPicture
-                images.append(("inline", ishp))
-        for shp in doc.Shapes:
-            if getattr(shp, "Type", None) in (11, 13):  # msoLinkedPicture / msoPicture
-                images.append(("floating", shp))
+        images = _collect_images(doc)
 
         if act == "list":
             items = []
@@ -4994,15 +5185,44 @@ async def word_live_manage_images(
                         has_caption = _is_caption_para(para.Previous()) or _is_caption_para(para.Next())
                     except Exception:
                         pass
-                w_pt = float(obj.Width)
-                h_pt = float(obj.Height)
+                w_pt = _safe_float(getattr(obj, "Width", 0.0))
+                h_pt = _safe_float(getattr(obj, "Height", 0.0))
+                crops_pt = _get_crops_pt(obj)
+                crops_cm = {k: round(v / _PT_PER_CM, 2) for k, v in crops_pt.items()}
+                orig_w_pt, orig_h_pt = _get_original_size_pt(obj, kind)
+                cw_pt = _get_content_width_pt(doc, obj, kind)
+                dpi_approx = None
+                blob = _extract_image_bytes(obj, kind)
+                if blob and w_pt > 0:
+                    try:
+                        import io
+                        from PIL import Image
+
+                        with Image.open(io.BytesIO(blob)) as im:
+                            px_w, _px_h = im.size
+                        if px_w > 0:
+                            dpi_approx = round(px_w / (w_pt / 72.0), 1)
+                    except Exception:
+                        dpi_approx = None
+
                 items.append({
                     "index": idx,
                     "kind": kind,
+                    "is_inline": (kind == "inline"),
                     "width_pt": round(w_pt, 2),
                     "height_pt": round(h_pt, 2),
                     "width_cm": round(w_pt / _PT_PER_CM, 2),
                     "height_cm": round(h_pt / _PT_PER_CM, 2),
+                    "original_width_cm": round(orig_w_pt / _PT_PER_CM, 2),
+                    "original_height_cm": round(orig_h_pt / _PT_PER_CM, 2),
+                    "crop_pt": crops_pt,
+                    "crop_cm": crops_cm,
+                    "rotation_deg": round(_safe_float(getattr(obj, "Rotation", 0.0)), 2),
+                    "wrap_type": _get_wrap_name(obj, kind),
+                    "title": _safe_str(getattr(obj, "Title", None)),
+                    "alt_text": _safe_str(getattr(obj, "AlternativeText", None)),
+                    "dpi_approx": dpi_approx,
+                    "exceeds_content_width": bool(cw_pt is not None and w_pt > cw_pt + 1.5),
                     "surrounding_text": surrounding,
                     "has_caption": has_caption,
                 })
@@ -5024,8 +5244,8 @@ async def word_live_manage_images(
                     obj.Width = float(width_cm) * _PT_PER_CM
                 if height_cm is not None:
                     obj.Height = float(height_cm) * _PT_PER_CM
-            w_pt = float(obj.Width)
-            h_pt = float(obj.Height)
+            w_pt = _safe_float(getattr(obj, "Width", 0.0))
+            h_pt = _safe_float(getattr(obj, "Height", 0.0))
             return json.dumps({
                 "success": True,
                 "document": doc.Name,
@@ -5036,6 +5256,266 @@ async def word_live_manage_images(
                 "height_pt": round(h_pt, 2),
                 "width_cm": round(w_pt / _PT_PER_CM, 2),
                 "height_cm": round(h_pt / _PT_PER_CM, 2),
+            }, ensure_ascii=False)
+
+        if act == "crop":
+            orig_w_pt, orig_h_pt = _get_original_size_pt(obj, kind)
+            if orig_w_pt <= 0 or orig_h_pt <= 0:
+                return json.dumps({"error": "Could not determine original image dimensions for cropping."})
+            warnings: List[str] = []
+            crop_l = crop_r = crop_t = crop_b = None
+
+            if trim_whitespace:
+                blob = _extract_image_bytes(obj, kind)
+                if not blob:
+                    return json.dumps({"error": "Could not extract image bytes from WordOpenXML for trim_whitespace."})
+                import io
+                from PIL import Image, ImageChops
+
+                tol = int(whitespace_tolerance)
+                with Image.open(io.BytesIO(blob)) as im:
+                    rgb = im.convert("RGB")
+                    px_w, px_h = rgb.size
+                    bg = Image.new("RGB", (px_w, px_h), (255, 255, 255))
+                    diff = ImageChops.difference(rgb, bg)
+                    r_ch, g_ch, b_ch = diff.split()
+                    max_diff = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
+                    mask = max_diff.point(lambda p: 255 if p > tol else 0)
+                    bbox = mask.getbbox()
+                if bbox is None:
+                    warnings.append("Image appears uniformly white within tolerance; no whitespace trim applied.")
+                    crop_l = crop_r = crop_t = crop_b = 0.0
+                else:
+                    bx0, by0, bx1, by1 = bbox
+                    crop_l = (bx0 / px_w) * orig_w_pt
+                    crop_r = ((px_w - bx1) / px_w) * orig_w_pt
+                    crop_t = (by0 / px_h) * orig_h_pt
+                    crop_b = ((px_h - by1) / px_h) * orig_h_pt
+            elif crop_percent is not None:
+                if not isinstance(crop_percent, dict):
+                    return json.dumps({"error": "crop_percent must be a dict with keys left, right, top, bottom"})
+                for side in ("left", "right", "top", "bottom"):
+                    pv = crop_percent.get(side)
+                    if pv is not None and (not isinstance(pv, (int, float)) or isinstance(pv, bool) or pv < 0 or pv > 90):
+                        return json.dumps({"error": f"crop_percent['{side}'] must be between 0 and 90"})
+                crop_l = (float(crop_percent["left"]) / 100.0) * orig_w_pt if "left" in crop_percent and crop_percent["left"] is not None else None
+                crop_r = (float(crop_percent["right"]) / 100.0) * orig_w_pt if "right" in crop_percent and crop_percent["right"] is not None else None
+                crop_t = (float(crop_percent["top"]) / 100.0) * orig_h_pt if "top" in crop_percent and crop_percent["top"] is not None else None
+                crop_b = (float(crop_percent["bottom"]) / 100.0) * orig_h_pt if "bottom" in crop_percent and crop_percent["bottom"] is not None else None
+            else:
+                if all(v is None for v in (crop_left_cm, crop_right_cm, crop_top_cm, crop_bottom_cm)):
+                    return json.dumps({"error": "Provide crop_*_cm, crop_percent, or trim_whitespace=True for action='crop'"})
+                crop_l = float(crop_left_cm) * _PT_PER_CM if crop_left_cm is not None else None
+                crop_r = float(crop_right_cm) * _PT_PER_CM if crop_right_cm is not None else None
+                crop_t = float(crop_top_cm) * _PT_PER_CM if crop_top_cm is not None else None
+                crop_b = float(crop_bottom_cm) * _PT_PER_CM if crop_bottom_cm is not None else None
+
+            existing = _get_crops_pt(obj)
+            eff_l = existing["left"] if crop_l is None else crop_l
+            eff_r = existing["right"] if crop_r is None else crop_r
+            eff_t = existing["top"] if crop_t is None else crop_t
+            eff_b = existing["bottom"] if crop_b is None else crop_b
+            if eff_l < 0 or eff_r < 0 or eff_t < 0 or eff_b < 0:
+                return json.dumps({"error": "Crop values must be non-negative."})
+            if (eff_l + eff_r) >= orig_w_pt:
+                return json.dumps({
+                    "error": f"Combined horizontal crop ({eff_l + eff_r:.2f} pt) must be less than original width ({orig_w_pt:.2f} pt)."
+                })
+            if (eff_t + eff_b) >= orig_h_pt:
+                return json.dumps({
+                    "error": f"Combined vertical crop ({eff_t + eff_b:.2f} pt) must be less than original height ({orig_h_pt:.2f} pt)."
+                })
+
+            with undo_record(app, f"MCP: Crop Image {image_index}", doc):
+                pf = obj.PictureFormat
+                if crop_l is not None:
+                    pf.CropLeft = round(eff_l, 2)
+                if crop_r is not None:
+                    pf.CropRight = round(eff_r, 2)
+                if crop_t is not None:
+                    pf.CropTop = round(eff_t, 2)
+                if crop_b is not None:
+                    pf.CropBottom = round(eff_b, 2)
+
+            res = {
+                "success": True,
+                "document": doc.Name,
+                "action": "crop",
+                "image_index": image_index,
+                "kind": kind,
+                "crop_pt": {
+                    "left": round(eff_l, 2), "right": round(eff_r, 2),
+                    "top": round(eff_t, 2), "bottom": round(eff_b, 2),
+                },
+                "crop_cm": {
+                    "left": round(eff_l / _PT_PER_CM, 2), "right": round(eff_r / _PT_PER_CM, 2),
+                    "top": round(eff_t / _PT_PER_CM, 2), "bottom": round(eff_b / _PT_PER_CM, 2),
+                },
+                "original_width_cm": round(orig_w_pt / _PT_PER_CM, 2),
+                "original_height_cm": round(orig_h_pt / _PT_PER_CM, 2),
+            }
+            if warnings:
+                res["warnings"] = warnings
+            return json.dumps(res, ensure_ascii=False)
+
+        if act == "set_layout":
+            wt_low = wrap_type.lower() if wrap_type is not None else None
+            al_low = alignment.lower() if alignment is not None else None
+            rel_low = relative_to.lower() if relative_to is not None else None
+            z_low = z_order.lower() if z_order is not None else None
+            wants_floating = (
+                (wt_low is not None and wt_low != "inline")
+                or z_low is not None
+                or left_cm is not None
+                or top_cm is not None
+            )
+            converted = False
+            with undo_record(app, f"MCP: Set Image Layout {image_index}", doc):
+                if kind == "inline" and wants_floating:
+                    obj = obj.ConvertToShape()
+                    kind = "floating"
+                    converted = True
+                elif kind == "floating" and wt_low == "inline":
+                    obj = obj.ConvertToInlineShape()
+                    kind = "inline"
+                    converted = True
+
+                if kind == "inline":
+                    if al_low is not None:
+                        obj.Range.ParagraphFormat.Alignment = align_to_wd[al_low]
+                else:
+                    if wt_low is not None and wt_low != "inline":
+                        obj.WrapFormat.Type = wrap_to_wd[wt_low]
+                    if rel_low is not None:
+                        obj.RelativeHorizontalPosition = rel_to_wd[rel_low]
+                        obj.RelativeVerticalPosition = rel_to_wd[rel_low]
+                    if left_cm is not None:
+                        obj.Left = float(left_cm) * _PT_PER_CM
+                    if top_cm is not None:
+                        obj.Top = float(top_cm) * _PT_PER_CM
+                    if al_low is not None:
+                        # Word Shape alignment constants: wdShapeLeft=-999998, Center=-999995, Right=-999996
+                        shape_align_map = {"left": -999998, "center": -999995, "right": -999996}
+                        obj.Left = shape_align_map[al_low]
+                    if z_low is not None:
+                        obj.ZOrder(z_to_cmd[z_low])
+
+            new_idx = _find_index(doc, obj, image_index)
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "set_layout",
+                "image_index": image_index,
+                "new_image_index": new_idx,
+                "converted": converted,
+                "is_inline": (kind == "inline"),
+                "kind": kind,
+                "wrap_type": _get_wrap_name(obj, kind) if wt_low is None else wt_low,
+            }, ensure_ascii=False)
+
+        if act == "replace":
+            abs_path = os.path.abspath(image_path)
+            old_w_pt = _safe_float(getattr(obj, "Width", 0.0))
+            old_h_pt = _safe_float(getattr(obj, "Height", 0.0))
+            old_title = _safe_str(getattr(obj, "Title", None))
+            old_alt = _safe_str(getattr(obj, "AlternativeText", None))
+            old_wrap = getattr(obj.WrapFormat, "Type", None) if kind == "floating" else None
+            old_left = _safe_float(getattr(obj, "Left", 0.0)) if kind == "floating" else 0.0
+            old_top = _safe_float(getattr(obj, "Top", 0.0)) if kind == "floating" else 0.0
+
+            with undo_record(app, f"MCP: Replace Image {image_index}", doc):
+                if kind == "inline":
+                    ins_rng = obj.Range.Duplicate
+                    obj.Delete()
+                    new_obj = ins_rng.InlineShapes.AddPicture(
+                        FileName=abs_path, LinkToFile=False, SaveWithDocument=True,
+                    )
+                else:
+                    anchor_rng = obj.Anchor.Duplicate
+                    obj.Delete()
+                    target_w = float(width_cm) * _PT_PER_CM if width_cm is not None else (old_w_pt if keep_size and old_w_pt > 0 else -1)
+                    target_h = -1 if width_cm is not None else (old_h_pt if keep_size and old_h_pt > 0 else -1)
+                    new_obj = doc.Shapes.AddPicture(
+                        FileName=abs_path, LinkToFile=False, SaveWithDocument=True,
+                        Left=old_left, Top=old_top, Width=target_w, Height=target_h, Anchor=anchor_rng,
+                    )
+                    if isinstance(old_wrap, int):
+                        new_obj.WrapFormat.Type = old_wrap
+
+                if width_cm is not None:
+                    new_obj.LockAspectRatio = -1 if lock_aspect_ratio else 0
+                    new_obj.Width = float(width_cm) * _PT_PER_CM
+                elif kind == "inline" and keep_size:
+                    new_obj.LockAspectRatio = -1 if lock_aspect_ratio else 0
+                    if old_w_pt > 0:
+                        new_obj.Width = old_w_pt
+                    if not lock_aspect_ratio and old_h_pt > 0:
+                        new_obj.Height = old_h_pt
+                if old_title:
+                    new_obj.Title = old_title
+                if old_alt:
+                    new_obj.AlternativeText = old_alt
+
+            new_idx = _find_index(doc, new_obj, image_index)
+            nw_pt = _safe_float(getattr(new_obj, "Width", 0.0))
+            nh_pt = _safe_float(getattr(new_obj, "Height", 0.0))
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "replace",
+                "image_index": image_index,
+                "new_image_index": new_idx,
+                "is_inline": (kind == "inline"),
+                "kind": kind,
+                "width_cm": round(nw_pt / _PT_PER_CM, 2),
+                "height_cm": round(nh_pt / _PT_PER_CM, 2),
+            }, ensure_ascii=False)
+
+        if act == "reset":
+            with undo_record(app, f"MCP: Reset Image {image_index}", doc):
+                pf = obj.PictureFormat
+                pf.CropLeft = 0.0
+                pf.CropRight = 0.0
+                pf.CropTop = 0.0
+                pf.CropBottom = 0.0
+                pf.Brightness = 0.5
+                pf.Contrast = 0.5
+                pf.ColorType = 1  # msoPictureAutomatic
+                if reset_size:
+                    if kind == "floating":
+                        obj.ScaleWidth(1.0, True)
+                        obj.ScaleHeight(1.0, True)
+                    else:
+                        sw_attr = getattr(obj, "ScaleWidth", None)
+                        if callable(sw_attr):
+                            obj.ScaleWidth(1.0, True)
+                            obj.ScaleHeight(1.0, True)
+                        else:
+                            obj.ScaleWidth = 100.0
+                            obj.ScaleHeight = 100.0
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "reset",
+                "image_index": image_index,
+                "kind": kind,
+                "reset_size": bool(reset_size),
+            }, ensure_ascii=False)
+
+        if act == "set_alt_text":
+            with undo_record(app, f"MCP: Set Image Alt Text {image_index}", doc):
+                if title is not None:
+                    obj.Title = title
+                if alt_text is not None:
+                    obj.AlternativeText = alt_text
+            return json.dumps({
+                "success": True,
+                "document": doc.Name,
+                "action": "set_alt_text",
+                "image_index": image_index,
+                "kind": kind,
+                "title": _safe_str(getattr(obj, "Title", None)),
+                "alt_text": _safe_str(getattr(obj, "AlternativeText", None)),
             }, ensure_ascii=False)
 
         with undo_record(app, f"MCP: Delete Image {image_index}", doc):

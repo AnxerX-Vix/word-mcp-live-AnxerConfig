@@ -592,7 +592,7 @@ class TestLiveAcademicTools(unittest.TestCase):
                 with patch.dict(os.environ, {"MCP_LIVE_ONLY": val}):
                     srv_main.register_tools()
                 names = asyncio.run(_list_names(test_mcp))
-                self.assertEqual(len(names), 55, f"Expected 55 live tools for {val}, got {len(names)}")
+                self.assertEqual(len(names), 56, f"Expected 56 live tools for {val}, got {len(names)}")
                 self.assertTrue(all(n.startswith("word_live_") or n == "word_screen_capture" for n in names))
 
             full_mcp = FastMCP("test-full")
@@ -600,7 +600,7 @@ class TestLiveAcademicTools(unittest.TestCase):
             with patch.dict(os.environ, {"MCP_LIVE_ONLY": "false"}):
                 srv_main.register_tools()
             full_names = asyncio.run(_list_names(full_mcp))
-            self.assertEqual(len(full_names), 130)
+            self.assertEqual(len(full_names), 131)
         finally:
             srv_main.mcp = orig_mcp
 
@@ -2743,6 +2743,578 @@ class TestLiveAcademicTools(unittest.TestCase):
         self.assertAlmostEqual(tabs[0]["position_pt"], 36.0, places=2)
         self.assertEqual(tabs[0]["alignment"], "list")
         self.assertEqual(tabs[1]["alignment"], "right")
+
+    def test_v240_audit_document_flat_opc_xml(self):
+        from word_document_server.tools import live_read_tools
+
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+          <pkg:part pkg:name="/word/styles.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml">
+            <pkg:xmlData>
+              <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+                  <w:name w:val="Normal"/>
+                  <w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>
+                </w:style>
+                <w:style w:type="table" w:styleId="TableGrid">
+                  <w:name w:val="Table Grid"/>
+                  <w:tblPr>
+                    <w:tblBorders>
+                      <w:top w:val="single"/>
+                      <w:left w:val="single"/>
+                      <w:bottom w:val="single"/>
+                      <w:right w:val="single"/>
+                      <w:insideH w:val="single"/>
+                      <w:insideV w:val="single"/>
+                    </w:tblBorders>
+                  </w:tblPr>
+                </w:style>
+              </w:styles>
+            </pkg:xmlData>
+          </pkg:part>
+          <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+            <pkg:xmlData>
+              <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                          xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                <w:body>
+                  <w:p>
+                    <w:pPr><w:shd w:fill="EFEFEF"/></w:pPr>
+                    <w:r>
+                      <w:rPr><w:color w:val="1F4E79"/><w:highlight w:val="yellow"/></w:rPr>
+                      <w:t>Colored text</w:t>
+                    </w:r>
+                    <w:r>
+                      <w:drawing>
+                        <wp:inline>
+                          <wp:extent cx="6480000" cy="1800000"/>
+                          <a:srcRect l="10000" r="0" t="0" b="0"/>
+                        </wp:inline>
+                      </w:drawing>
+                    </w:r>
+                  </w:p>
+                  <w:tbl>
+                    <w:tblPr>
+                      <w:tblW w:w="10000" w:type="dxa"/>
+                      <w:tblBorders><w:top w:val="single"/></w:tblBorders>
+                    </w:tblPr>
+                    <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>H2</w:t></w:r></w:p></w:tc></w:tr>
+                    <w:tr><w:tc><w:p><w:r><w:t>C1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>C2</w:t></w:r></w:p></w:tc></w:tr>
+                  </w:tbl>
+                  <w:tbl>
+                    <w:tblPr>
+                      <w:tblStyle w:val="TableGrid"/>
+                      <w:tblW w:w="5000" w:type="dxa"/>
+                    </w:tblPr>
+                    <w:tr><w:tc><w:p><w:r><w:t>StyleBorder</w:t></w:r></w:p></w:tc></w:tr>
+                  </w:tbl>
+                  <w:tbl>
+                    <w:tblPr>
+                      <w:tblStyle w:val="TableGrid"/>
+                      <w:tblW w:w="5000" w:type="dxa"/>
+                      <w:tblBorders>
+                        <w:top w:val="nil"/>
+                        <w:left w:val="nil"/>
+                        <w:bottom w:val="nil"/>
+                        <w:right w:val="nil"/>
+                        <w:insideH w:val="nil"/>
+                        <w:insideV w:val="nil"/>
+                      </w:tblBorders>
+                    </w:tblPr>
+                    <w:tr><w:tc><w:p><w:r><w:t>NoBorder</w:t></w:r></w:p></w:tc></w:tr>
+                  </w:tbl>
+                  <w:p>
+                    <w:pPr>
+                      <w:sectPr>
+                        <w:pgSz w:w="11906" w:h="16838"/>
+                        <w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440" w:header="720" w:footer="720"/>
+                        <w:titlePg/>
+                        <w:cols w:num="1"/>
+                      </w:sectPr>
+                    </w:pPr>
+                  </w:p>
+                  <w:p>
+                    <w:r>
+                      <w:drawing>
+                        <wp:anchor><wp:extent cx="1800000" cy="900000"/></wp:anchor>
+                      </w:drawing>
+                    </w:r>
+                  </w:p>
+                  <w:sectPr>
+                    <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+                    <w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440" w:header="720" w:footer="720"/>
+                    <w:cols w:num="2"/>
+                  </w:sectPr>
+                </w:body>
+              </w:document>
+            </pkg:xmlData>
+          </pkg:part>
+        </pkg:package>"""
+
+        app, doc = self._mock_com()
+        doc.Name = "Document1"
+        doc.WordOpenXML = xml
+        doc.ComputeStatistics.return_value = 3
+        doc.Paragraphs.Count = 7
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc):
+            res = _call_tool(live_read_tools.word_live_audit_document())
+
+        self.assertTrue(res.get("success"), res)
+        self.assertEqual(res["document"], "Document1")
+        self.assertEqual(res["pages"], 3)
+        self.assertEqual(res["sections_count"], 2)
+        self.assertEqual(res["tables"], 3)
+        self.assertEqual(res["images"], 2)
+        self.assertEqual(res["sections"][0]["orientation"], "portrait")
+        self.assertTrue(res["sections"][0]["different_first_page"])
+        self.assertEqual(res["sections"][1]["orientation"], "landscape")
+        self.assertEqual(res["sections"][1]["columns"], 2)
+        self.assertEqual(res["fonts"][0]["name"], "Times New Roman")
+        self.assertEqual(res["font_sizes_pt"], [12.0])
+        self.assertEqual(res["colors"]["text_colors"][0]["color"], "#1F4E79")
+        self.assertEqual(res["colors"]["shading_colors"][0]["color"], "#EFEFEF")
+        self.assertEqual(res["colors"]["highlight_colors"][0]["color"], "yellow")
+        self.assertTrue(res["table_summaries"][0]["repeat_header_row"])
+        self.assertTrue(res["table_summaries"][0]["exceeds_content_width"])
+        self.assertTrue(res["table_summaries"][0]["has_borders"])
+        self.assertTrue(res["table_summaries"][1]["has_borders"])   # inherited from TableGrid style
+        self.assertFalse(res["table_summaries"][2]["has_borders"])  # direct tblBorders overridden to nil
+        self.assertTrue(res["image_summaries"][0]["has_crop"])
+        self.assertTrue(res["image_summaries"][0]["exceeds_content_width"])
+        self.assertFalse(res["image_summaries"][1]["is_inline"])
+        self.assertTrue(any("Table 1" in w for w in res["warnings"]))
+        self.assertTrue(any("Image 1" in w for w in res["warnings"]))
+
+    def test_v240_diagnose_layout_xml_fast_path_toc_heading_and_fallback(self):
+        from word_document_server.tools import live_read_tools
+
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+          <pkg:part pkg:name="/word/styles.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml">
+            <pkg:xmlData>
+              <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+                <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>
+                <w:style w:type="paragraph" w:styleId="TOCHeading"><w:name w:val="TOC Heading"/></w:style>
+              </w:styles>
+            </pkg:xmlData>
+          </pkg:part>
+          <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+            <pkg:xmlData>
+              <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                  <w:p><w:r><w:t>Cover</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:pStyle w:val="TOCHeading"/><w:pageBreakBefore/></w:pPr><w:r><w:t>Contents</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>""" + ("A" * 115) + """</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>K1</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>K2</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>K3</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>K4</w:t></w:r></w:p>
+                  <w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>K5</w:t></w:r></w:p>
+                  <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+                  <w:tbl>
+                    <w:tr><w:tc><w:p><w:r><w:t>R1C1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>R1C2</w:t></w:r></w:p></w:tc></w:tr>
+                    <w:tr><w:tc><w:p><w:r><w:t>R2C1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>R2C2</w:t></w:r></w:p></w:tc></w:tr>
+                  </w:tbl>
+                  <w:sectPr/>
+                </w:body>
+              </w:document>
+            </pkg:xmlData>
+          </pkg:part>
+        </pkg:package>"""
+
+        app, doc = self._mock_com()
+        doc.WordOpenXML = xml
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc):
+            r_xml = _call_tool(live_read_tools.word_live_diagnose_layout())
+
+        self.assertTrue(r_xml.get("success"), r_xml)
+        self.assertEqual(r_xml["engine"], "xml")
+        # 9 body paragraphs + 4 table cell paragraphs + 2 row-end marks = 15 (matches Word Paragraphs.Count)
+        self.assertEqual(r_xml["total_paragraphs"], 15)
+        self.assertEqual(sum(r_xml["style_summary"].values()), 13)  # row-end marks excluded from style_summary
+        types = [iss["type"] for iss in r_xml["issues"]]
+        self.assertIn("keep_with_next_chain", types)
+        self.assertIn("heading_on_body_text", types)
+        self.assertIn("manual_page_breaks", types)
+        self.assertNotIn("page_break_before_misuse", types)
+
+        # COM fallback (no WordOpenXML string) also ignores TOC Heading
+        app2, doc2 = self._mock_com()
+        p1 = MagicMock()
+        p1.Format = SimpleNamespace(KeepWithNext=False, PageBreakBefore=False)
+        p1.Range.Text = "Intro\r"
+        p1.Range.Style = "Normal"
+        p2 = MagicMock()
+        p2.Format = SimpleNamespace(KeepWithNext=False, PageBreakBefore=True)
+        p2.Range.Text = "Daftar Isi\r"
+        p2.Range.Style = "TOC Heading"
+        doc2.Paragraphs = MagicMock()
+        doc2.Paragraphs.Count = 2
+        doc2.Paragraphs.__iter__.side_effect = lambda: iter([p1, p2])
+        doc2.Content.Duplicate.Find.Execute.return_value = False
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app2), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc2):
+            r_com = _call_tool(live_read_tools.word_live_diagnose_layout())
+
+        self.assertTrue(r_com.get("success"), r_com)
+        self.assertEqual(r_com["engine"], "com_fallback")
+        self.assertNotIn("page_break_before_misuse", [iss["type"] for iss in r_com["issues"]])
+
+    def test_v240_get_paragraph_format_xml_fast_path_inheritance_and_fallback(self):
+        from word_document_server.tools import live_read_tools
+
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+          <pkg:part pkg:name="/word/styles.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml">
+            <pkg:xmlData>
+              <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+                  <w:name w:val="Normal"/>
+                  <w:pPr><w:spacing w:after="120" w:line="360" w:lineRule="auto"/></w:pPr>
+                  <w:rPr><w:rFonts w:ascii="Calibri"/><w:sz w:val="22"/></w:rPr>
+                </w:style>
+                <w:style w:type="paragraph" w:styleId="Heading1">
+                  <w:name w:val="heading 1"/>
+                  <w:basedOn w:val="Normal"/>
+                  <w:pPr>
+                    <w:jc w:val="center"/>
+                    <w:spacing w:before="240"/>
+                    <w:tabs>
+                      <w:tab w:val="list" w:pos="720"/>
+                      <w:tab w:val="list" w:pos="720"/>
+                    </w:tabs>
+                  </w:pPr>
+                  <w:rPr><w:b/><w:sz w:val="28"/></w:rPr>
+                </w:style>
+                <w:style w:type="table" w:styleId="TableGrid">
+                  <w:name w:val="Table Grid"/>
+                  <w:tblPr><w:tblBorders><w:top w:val="single"/></w:tblBorders></w:tblPr>
+                </w:style>
+              </w:styles>
+            </pkg:xmlData>
+          </pkg:part>
+          <pkg:part pkg:name="/word/numbering.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml">
+            <pkg:xmlData>
+              <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:abstractNum w:abstractNumId="1">
+                  <w:lvl w:ilvl="0">
+                    <w:start w:val="1"/>
+                    <w:numFmt w:val="upperLetter"/>
+                    <w:lvlText w:val="%1."/>
+                    <w:pPr><w:ind w:left="720" w:hanging="720"/></w:pPr>
+                  </w:lvl>
+                  <w:lvl w:ilvl="1">
+                    <w:start w:val="1"/>
+                    <w:numFmt w:val="decimal"/>
+                    <w:lvlText w:val="%1.%2"/>
+                    <w:pPr><w:ind w:left="1080" w:hanging="540"/></w:pPr>
+                  </w:lvl>
+                </w:abstractNum>
+                <w:abstractNum w:abstractNumId="2">
+                  <w:lvl w:ilvl="0">
+                    <w:numFmt w:val="unknownCustomFmt"/>
+                    <w:lvlText w:val="%1."/>
+                  </w:lvl>
+                </w:abstractNum>
+                <w:num w:numId="5"><w:abstractNumId w:val="1"/></w:num>
+                <w:num w:numId="9"><w:abstractNumId w:val="2"/></w:num>
+              </w:numbering>
+            </pkg:xmlData>
+          </pkg:part>
+          <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+            <pkg:xmlData>
+              <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                  <w:p>
+                    <w:pPr><w:pStyle w:val="Heading1"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr></w:pPr>
+                    <w:r><w:t>Inherited heading text</w:t></w:r>
+                  </w:p>
+                  <w:p>
+                    <w:pPr><w:pStyle w:val="Heading1"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr></w:pPr>
+                    <w:r><w:t>Second heading</w:t></w:r>
+                  </w:p>
+                  <w:p>
+                    <w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="5"/></w:numPr></w:pPr>
+                    <w:r><w:t>Sub item</w:t></w:r>
+                  </w:p>
+                  <w:tbl>
+                    <w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr>
+                    <w:tr>
+                      <w:tc><w:p><w:r><w:t>Cell plain</w:t></w:r></w:p></w:tc>
+                      <w:tc><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Cell heading</w:t></w:r></w:p></w:tc>
+                    </w:tr>
+                  </w:tbl>
+                  <w:p>
+                    <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="9"/></w:numPr></w:pPr>
+                    <w:r><w:t>Unresolved list</w:t></w:r>
+                  </w:p>
+                  <w:sectPr/>
+                </w:body>
+              </w:document>
+            </pkg:xmlData>
+          </pkg:part>
+        </pkg:package>"""
+
+        app, doc = self._mock_com()
+        doc.WordOpenXML = xml
+        doc.Paragraphs.Count = 7  # 3 body + 2 cells + 1 row-end mark + 1 unresolved para
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc):
+            r_full = _call_tool(live_read_tools.word_live_get_paragraph_format(
+                start_paragraph=1, end_paragraph=6, exclude_tables=True,
+            ))
+            r_cmp = _call_tool(live_read_tools.word_live_get_paragraph_format(
+                start_paragraph=1, end_paragraph=6, compact=True,
+            ))
+
+        self.assertTrue(r_full.get("success"), r_full)
+        self.assertEqual(r_full["engine"], "xml")
+        self.assertEqual(len(r_full["paragraphs"]), 3)
+        p1, p2, p3 = r_full["paragraphs"]
+        self.assertEqual(p1["style"], "Heading 1")
+        self.assertEqual(p1["font_name"], "Calibri")  # inherited via basedOn Normal
+        self.assertEqual(p1["font_size"], 14.0)
+        self.assertTrue(p1["bold"])
+        self.assertEqual(p1["alignment"], "center")
+        self.assertEqual(p1["space_before_pt"], 12.0)
+        self.assertEqual(p1["space_after_pt"], 6.0)
+        self.assertEqual(p1["line_spacing_rule"], "1.5_lines")
+        self.assertEqual(p1["list_type"], "upper_letter")
+        self.assertEqual(p1["list_string"], "A.")
+        self.assertEqual(p1["left_indent_pt"], 36.0)        # inherited from numbering.xml
+        self.assertEqual(p1["first_line_indent_pt"], -36.0) # inherited hanging indent
+        self.assertEqual(len(p1["tab_stops"]), 1)           # deduplicated
+        self.assertEqual(p2["list_string"], "B.")
+        self.assertEqual(p3["list_string"], "B.1")
+        self.assertEqual(p3["left_indent_pt"], 54.0)
+        self.assertEqual(p3["first_line_indent_pt"], -27.0)
+
+        # Compact mode preserves numbering indents, list_string, table cell metadata, and table style
+        self.assertEqual(r_cmp["engine"], "xml")
+        cmp_by_idx = {p["index"]: p for p in r_cmp["paragraphs"]}
+        self.assertNotIn("tab_stops", cmp_by_idx[1])
+        self.assertEqual(cmp_by_idx[1]["list_string"], "A.")
+        self.assertEqual(cmp_by_idx[1]["left_indent_pt"], 36.0)
+        self.assertEqual(cmp_by_idx[1]["first_line_indent_pt"], -36.0)
+        self.assertTrue(cmp_by_idx[4]["in_table"])
+        self.assertEqual(cmp_by_idx[4]["table_index"], 1)
+        self.assertEqual(cmp_by_idx[4]["row"], 1)
+        self.assertEqual(cmp_by_idx[4]["col"], 1)
+        self.assertFalse(cmp_by_idx[4].get("is_row_end_mark", False))
+        self.assertEqual(cmp_by_idx[4]["style"], "Table Grid")
+        self.assertTrue(cmp_by_idx[5]["in_table"])
+        self.assertEqual(cmp_by_idx[5]["col"], 2)
+        self.assertEqual(cmp_by_idx[5]["style"], "Heading 1")  # explicit pStyle preserved
+        self.assertTrue(cmp_by_idx[6]["is_row_end_mark"])
+
+        # Unresolved custom numFmt OR live-only field char_start must fall back to COM
+        com_p = MagicMock()
+        com_p.Range.Text = "Unresolved list\r"
+        com_p.Range.Start = 50
+        com_p.Range.End = 66
+        com_p.Range.Style = "Normal"
+        com_p.Range.Font.Name = "Calibri"
+        com_p.Range.Font.Size = 11
+        com_p.Range.Font.Bold = False
+        com_p.Range.Font.Italic = False
+        com_p.Range.Font.Color = 0
+        com_p.Range.HighlightColorIndex = 0
+        com_p.Range.ListFormat = SimpleNamespace(ListType=4, ListLevelNumber=1, ListString="1.")
+        com_p.Format = SimpleNamespace(
+            Alignment=0, SpaceBefore=0.0, SpaceAfter=0.0,
+            LineSpacing=12.0, LineSpacingRule=0,
+            PageBreakBefore=False, KeepWithNext=False, KeepTogether=False,
+            LeftIndent=0.0, FirstLineIndent=0.0, TabStops=[],
+        )
+        span = MagicMock()
+        span.Paragraphs = [com_p]
+        doc.Range.return_value = span
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc):
+            r_fb_char = _call_tool(live_read_tools.word_live_get_paragraph_format(
+                start_paragraph=1, end_paragraph=1, fields=["index", "char_start"],
+            ))
+            r_fb_unres = _call_tool(live_read_tools.word_live_get_paragraph_format(
+                start_paragraph=7, end_paragraph=7, compact=True,
+            ))
+        self.assertEqual(r_fb_char["engine"], "com_fallback")
+        self.assertEqual(r_fb_char["paragraphs"][0]["char_start"], 50)
+        self.assertEqual(r_fb_unres["engine"], "com_fallback")
+        self.assertEqual(r_fb_unres["paragraphs"][0]["list_string"], "1.")
+
+    def test_v240_manage_images_stage_a_list_crop_layout_replace_reset_alt(self):
+        import base64
+        import io
+        import os
+        import tempfile
+        from PIL import Image, ImageDraw
+
+        # Build a 100x80 PNG with 10px white margin around a black box
+        im = Image.new("RGB", (100, 80), (255, 255, 255))
+        ImageDraw.Draw(im).rectangle([10, 10, 89, 69], fill=(0, 0, 0))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        b64_png = base64.b64encode(png_bytes).decode("ascii")
+        img_opc = (
+            '<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">'
+            '<pkg:part pkg:name="/word/media/image1.png" pkg:contentType="image/png">'
+            f'<pkg:binaryData>{b64_png}</pkg:binaryData>'
+            '</pkg:part></pkg:package>'
+        )
+
+        app, doc = self._mock_com()
+        ps = SimpleNamespace(PageWidth=595.0, LeftMargin=72.0, RightMargin=72.0)
+        doc.Sections.return_value = SimpleNamespace(PageSetup=ps)
+
+        ishp = MagicMock()
+        ishp.Type = 3
+        ishp.Width = 200.0
+        ishp.Height = 160.0
+        ishp.ScaleWidth = 100.0
+        ishp.ScaleHeight = 100.0
+        ishp.Rotation = 0.0
+        ishp.Title = "Old Title"
+        ishp.AlternativeText = "Old Alt"
+        ishp.PictureFormat = SimpleNamespace(
+            CropLeft=0.0, CropRight=0.0, CropTop=0.0, CropBottom=0.0,
+            Brightness=0.2, Contrast=0.8, ColorType=2,
+        )
+        ishp.Range.WordOpenXML = img_opc
+        ishp.Range.Sections.return_value = SimpleNamespace(PageSetup=ps)
+        ishp.Range.Paragraphs.return_value = _make_para("Img para")
+        ishp.Range.ParagraphFormat = SimpleNamespace(Alignment=0)
+
+        converted_shp = MagicMock()
+        converted_shp.Type = 13
+        converted_shp.Width = 200.0
+        converted_shp.Height = 160.0
+        converted_shp.WrapFormat = SimpleNamespace(Type=0)
+        converted_shp.PictureFormat = SimpleNamespace(
+            CropLeft=0.0, CropRight=0.0, CropTop=0.0, CropBottom=0.0,
+            Brightness=0.2, Contrast=0.8, ColorType=2,
+        )
+        converted_shp.Name = "ConvertedPic"
+        ishp.ConvertToShape.return_value = converted_shp
+        converted_shp.ConvertToInlineShape.return_value = ishp
+
+        doc.InlineShapes = [ishp]
+        doc.Shapes = []
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            tf.write(png_bytes)
+            repl_path = tf.name
+
+        try:
+            with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+                 patch("word_document_server.core.word_com.find_document", return_value=doc), \
+                 patch("word_document_server.core.word_com.undo_record"):
+                # Upgraded list
+                r_list = _call_tool(live_tools.word_live_manage_images(action="list"))
+                # Crop percent & over-dimension guard
+                r_crop_pct = _call_tool(live_tools.word_live_manage_images(
+                    action="crop", image_index=1, crop_percent={"left": 10, "right": 10},
+                ))
+                r_crop_bad = _call_tool(live_tools.word_live_manage_images(
+                    action="crop", image_index=1, crop_left_cm=10.0, crop_right_cm=10.0,
+                ))
+                # trim_whitespace via Pillow
+                ishp.PictureFormat.CropLeft = 0.0
+                ishp.PictureFormat.CropRight = 0.0
+                r_trim = _call_tool(live_tools.word_live_manage_images(
+                    action="crop", image_index=1, trim_whitespace=True, whitespace_tolerance=10,
+                ))
+                # set_alt_text
+                r_alt = _call_tool(live_tools.word_live_manage_images(
+                    action="set_alt_text", image_index=1, title="Diagram 1", alt_text="Architecture overview",
+                ))
+                # set_layout: inline alignment
+                r_al = _call_tool(live_tools.word_live_manage_images(
+                    action="set_layout", image_index=1, alignment="center",
+                ))
+                # set_layout: inline -> floating conversion updates index list
+                def _to_shape():
+                    doc.InlineShapes = []
+                    doc.Shapes = [converted_shp]
+                    return converted_shp
+                ishp.ConvertToShape.side_effect = _to_shape
+                r_flt = _call_tool(live_tools.word_live_manage_images(
+                    action="set_layout", image_index=1, wrap_type="square", z_order="bring_to_front",
+                ))
+                # reset floating with reset_size=True
+                r_rst = _call_tool(live_tools.word_live_manage_images(
+                    action="reset", image_index=1, reset_size=True,
+                ))
+                # convert back to inline
+                def _to_inline():
+                    doc.Shapes = []
+                    doc.InlineShapes = [ishp]
+                    return ishp
+                converted_shp.ConvertToInlineShape.side_effect = _to_inline
+                r_inl = _call_tool(live_tools.word_live_manage_images(
+                    action="set_layout", image_index=1, wrap_type="inline",
+                ))
+                # replace inline image preserving metadata & width
+                new_ishp = MagicMock()
+                new_ishp.Type = 3
+                new_ishp.Width = 200.0
+                new_ishp.Height = 160.0
+                ishp.Range.Duplicate.InlineShapes.AddPicture.return_value = new_ishp
+                r_rep = _call_tool(live_tools.word_live_manage_images(
+                    action="replace", image_index=1, image_path=repl_path, keep_size=True,
+                ))
+        finally:
+            os.unlink(repl_path)
+
+        self.assertTrue(r_list.get("success"), r_list)
+        self.assertTrue(r_list["images"][0]["is_inline"])
+        self.assertAlmostEqual(r_list["images"][0]["dpi_approx"], 36.0, places=1)
+        self.assertFalse(r_list["images"][0]["exceeds_content_width"])
+
+        self.assertTrue(r_crop_pct.get("success"), r_crop_pct)
+        self.assertAlmostEqual(r_crop_pct["crop_pt"]["left"], 20.0, places=1)
+        self.assertIn("error", r_crop_bad)
+
+        self.assertTrue(r_trim.get("success"), r_trim)
+        self.assertAlmostEqual(ishp.PictureFormat.CropLeft, 20.0, places=1)
+        self.assertAlmostEqual(ishp.PictureFormat.CropRight, 20.0, places=1)
+        self.assertAlmostEqual(ishp.PictureFormat.CropTop, 20.0, places=1)
+        self.assertAlmostEqual(ishp.PictureFormat.CropBottom, 20.0, places=1)
+
+        self.assertTrue(r_alt.get("success"), r_alt)
+        self.assertEqual(ishp.Title, "Diagram 1")
+        self.assertEqual(ishp.AlternativeText, "Architecture overview")
+
+        self.assertTrue(r_al.get("success"), r_al)
+        self.assertEqual(ishp.Range.ParagraphFormat.Alignment, 1)
+
+        self.assertTrue(r_flt.get("success"), r_flt)
+        self.assertTrue(r_flt["converted"])
+        self.assertFalse(r_flt["is_inline"])
+        self.assertEqual(r_flt["new_image_index"], 1)
+        self.assertEqual(converted_shp.WrapFormat.Type, 0)
+        converted_shp.ZOrder.assert_called_once_with(0)
+
+        self.assertTrue(r_rst.get("success"), r_rst)
+        self.assertEqual(converted_shp.PictureFormat.Brightness, 0.5)
+        self.assertEqual(converted_shp.PictureFormat.Contrast, 0.5)
+        self.assertEqual(converted_shp.PictureFormat.ColorType, 1)
+        converted_shp.ScaleWidth.assert_called_once_with(1.0, True)
+        converted_shp.ScaleHeight.assert_called_once_with(1.0, True)
+
+        self.assertTrue(r_inl.get("success"), r_inl)
+        self.assertTrue(r_inl["converted"])
+        self.assertTrue(r_inl["is_inline"])
+
+        self.assertTrue(r_rep.get("success"), r_rep)
+        self.assertEqual(new_ishp.Title, "Diagram 1")
+        self.assertEqual(new_ishp.AlternativeText, "Architecture overview")
+        self.assertEqual(new_ishp.Width, 200.0)
 
 
 if __name__ == "__main__":

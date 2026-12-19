@@ -1413,11 +1413,12 @@ def _register_all_tools():
         exclude_tables: bool = False,
         styles: Optional[List[str]] = None,
         compact: bool = False,
+        use_xml_fast_path: bool = True,
     ):
         return live_read_tools.word_live_get_paragraph_format(
             filename, start_paragraph, end_paragraph, include_runs,
             fields, omit_defaults, text_preview_chars, include_table_info,
-            exclude_tables, styles, compact,
+            exclude_tables, styles, compact, use_xml_fast_path,
         )
 
     @mcp.tool(
@@ -2060,6 +2061,7 @@ def _register_all_tools():
             title="Word Live Manage Images",
             destructiveHint=True,
         ),
+        description=live_tools.word_live_manage_images.__doc__,
     )
     def word_live_manage_images(
         filename: Optional[str] = None,
@@ -2068,31 +2070,36 @@ def _register_all_tools():
         width_cm: Optional[float] = None,
         height_cm: Optional[float] = None,
         lock_aspect_ratio: bool = True,
+        crop_left_cm: Optional[float] = None,
+        crop_right_cm: Optional[float] = None,
+        crop_top_cm: Optional[float] = None,
+        crop_bottom_cm: Optional[float] = None,
+        crop_percent: Optional[Dict[str, float]] = None,
+        trim_whitespace: bool = False,
+        whitespace_tolerance: int = 10,
+        wrap_type: Optional[str] = None,
+        alignment: Optional[str] = None,
+        left_cm: Optional[float] = None,
+        top_cm: Optional[float] = None,
+        relative_to: Optional[str] = None,
+        z_order: Optional[str] = None,
+        image_path: Optional[str] = None,
+        keep_size: bool = True,
+        reset_size: bool = False,
+        title: Optional[str] = None,
+        alt_text: Optional[str] = None,
     ):
-        """[Windows only] List, resize, or delete existing images in an open Word document.
-
-        Manages both inline pictures (doc.InlineShapes) and floating picture shapes
-        (doc.Shapes of picture/linked-picture type) using a unified 1-based index.
-        Mutating actions ("resize", "delete") are wrapped in a single undoable Word record.
-
-        Args:
-            filename: Document name or path (None = active document).
-            action: Operation to perform:
-                - "list": Return each image's 1-based index, kind ("inline"/"floating"),
-                  width and height in points and centimeters, surrounding paragraph text,
-                  and whether an adjacent paragraph already contains a caption.
-                - "resize": Resize the target image by width_cm and/or height_cm.
-                - "delete": Remove the target image from the document.
-            image_index: 1-based image index from action="list" (used by "resize" and "delete").
-            width_cm: Target width in centimeters for action="resize".
-            height_cm: Target height in centimeters for action="resize".
-            lock_aspect_ratio: Preserve original aspect ratio when resizing (default True).
-
-        Returns:
-            JSON string with image metadata list or resize/delete confirmation.
-        """
         return live_tools.word_live_manage_images(
-            filename, action, image_index, width_cm, height_cm, lock_aspect_ratio,
+            filename=filename, action=action, image_index=image_index,
+            width_cm=width_cm, height_cm=height_cm, lock_aspect_ratio=lock_aspect_ratio,
+            crop_left_cm=crop_left_cm, crop_right_cm=crop_right_cm,
+            crop_top_cm=crop_top_cm, crop_bottom_cm=crop_bottom_cm,
+            crop_percent=crop_percent, trim_whitespace=trim_whitespace,
+            whitespace_tolerance=whitespace_tolerance,
+            wrap_type=wrap_type, alignment=alignment,
+            left_cm=left_cm, top_cm=top_cm, relative_to=relative_to, z_order=z_order,
+            image_path=image_path, keep_size=keep_size, reset_size=reset_size,
+            title=title, alt_text=alt_text,
         )
 
     @mcp.tool(
@@ -2288,6 +2295,23 @@ def _register_all_tools():
         return live_tools.word_live_manage_equations(
             filename, action, equation_index, equation_text,
             display_type, normalize_unicode, plain_text,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Word Live Audit Document",
+            readOnlyHint=True,
+        ),
+        description=live_read_tools.word_live_audit_document.__doc__,
+    )
+    def word_live_audit_document(
+        filename: Optional[str] = None,
+        include_details: Optional[List[str]] = None,
+        max_fonts: int = 15,
+        max_colors: int = 20,
+    ):
+        return live_read_tools.word_live_audit_document(
+            filename, include_details, max_fonts, max_colors,
         )
 
     @mcp.tool(

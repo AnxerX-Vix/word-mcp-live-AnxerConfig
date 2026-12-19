@@ -389,12 +389,21 @@ async def word_live_get_paragraph_format(
     exclude_tables: bool = False,
     styles: Optional[List[str]] = None,
     compact: bool = False,
+    use_xml_fast_path: bool = True,
 ) -> str:
     """[Requires Word open — Windows or macOS] Inspect paragraph formatting properties for diagnostics.
 
     Returns detailed formatting info for each paragraph in the range. Essential for
     debugging layout issues like unexpected page breaks (caused by keep_with_next chains),
     broken list formatting, wrong styles, or inconsistent fonts.
+
+    On Windows, uses a single-IPC ``WordOpenXML`` fast-path (``engine="xml"``) with
+    ``styles.xml`` inheritance (including table styles), ``numbering.xml`` list indents
+    and sequential ``list_string`` evaluation when ``use_xml_fast_path=True``,
+    ``include_runs=False``, and live-only fields (``char_start``, ``char_end``) are not
+    explicitly requested. Automatically falls back to live Word COM (``engine="com_fallback"``)
+    if XML is unavailable, fails to parse, has an unresolved ``list_string`` when needed,
+    or its paragraph count differs from ``doc.Paragraphs.Count``.
 
     Supports token-efficient filtering via `compact=True` (enables `omit_defaults=True`,
     uses a concise structural preset without `tab_stops` unless explicitly requested in
@@ -421,9 +430,10 @@ async def word_live_get_paragraph_format(
         compact: If True, enable `omit_defaults=True`, shorten default `text_preview_chars` to 50,
             and restrict output to a concise structural preset excluding `tab_stops` unless `fields`
             is provided explicitly (Windows).
+        use_xml_fast_path: If True (default), parse WordOpenXML in memory when safe and fall back to COM otherwise (Windows).
 
     Returns:
-        JSON with formatting details per paragraph.
+        JSON with formatting details per paragraph and ``engine`` ("xml" or "com_fallback").
     """
     if _MAC_AVAILABLE:
         from word_document_server.core.word_mac import mac_get_paragraph_format
@@ -467,6 +477,82 @@ async def word_live_get_paragraph_format(
         eff_omit_defaults = True if compact else omit_defaults
         preview_limit = (50 if compact else 80) if text_preview_chars is None else max(0, int(text_preview_chars))
         style_filter = {s.lower() for s in styles if s} if styles is not None else None
+        live_only_fields = {"char_start", "char_end"}
+        wants_live_only = bool(eff_fields and any(f in live_only_fields for f in eff_fields))
+
+        if use_xml_fast_path and not include_runs and not wants_live_only:
+            try:
+                from word_document_server.core.word_xml import (
+                    extract_body_paragraphs, get_doc_word_open_xml, parse_flat_opc,
+                )
+
+                xml_str = get_doc_word_open_xml(doc)
+                if xml_str:
+                    parts = parse_flat_opc(xml_str)
+                    xml_paras = extract_body_paragraphs(parts, include_row_end_marks=True)
+                    if len(xml_paras) == total_paras:
+                        slice_paras = xml_paras[start_paragraph - 1 : end_paragraph]
+                        needs_list_string = bool(eff_fields is None or "list_string" in eff_fields or compact)
+                        has_unresolved = needs_list_string and any(
+                            xp.get("list_string_unresolved") for xp in slice_paras
+                        )
+                        if not has_unresolved:
+                            for xp in slice_paras:
+                                if exclude_tables and xp["in_table"]:
+                                    continue
+                                if style_filter is not None and xp["style"].lower() not in style_filter:
+                                    continue
+                                txt = xp["text"]
+                                preview = "" if preview_limit == 0 else (
+                                    txt[:preview_limit] + ("..." if len(txt) > preview_limit else "")
+                                )
+                                info = {
+                                    "index": xp["index"],
+                                    "text_preview": preview,
+                                    "style": xp["style"],
+                                    "font_name": xp["font_name"],
+                                    "font_size": xp["font_size"],
+                                    "bold": xp["bold"],
+                                    "italic": xp["italic"],
+                                    "alignment": xp["alignment"],
+                                    "space_before_pt": xp["space_before_pt"],
+                                    "space_after_pt": xp["space_after_pt"],
+                                    "line_spacing": xp["line_spacing"],
+                                    "line_spacing_rule": xp["line_spacing_rule"],
+                                    "page_break_before": xp["page_break_before"],
+                                    "keep_with_next": xp["keep_with_next"],
+                                    "keep_together": xp["keep_together"],
+                                    "left_indent_pt": xp["left_indent_pt"],
+                                    "first_line_indent_pt": xp["first_line_indent_pt"],
+                                    "tab_stops": xp["tab_stops"],
+                                    "font_color": xp["font_color"],
+                                }
+                                if xp["list_type"] is not None:
+                                    info["list_type"] = xp["list_type"]
+                                    info["list_level"] = xp["list_level"]
+                                if xp.get("list_string") is not None:
+                                    info["list_string"] = xp["list_string"]
+                                if xp["highlight_color"] is not None:
+                                    info["highlight_color"] = xp["highlight_color"]
+                                if include_table_info or xp["in_table"]:
+                                    info["in_table"] = xp["in_table"]
+                                    if xp["in_table"]:
+                                        info["table_index"] = xp["table_index"]
+                                        info["row"] = xp["row"]
+                                        info["col"] = xp["col"]
+                                        info["is_row_end_mark"] = xp["is_row_end_mark"]
+                                if compact and fields is None:
+                                    info = {k: v for k, v in info.items() if k in _COMPACT_PRESET_FIELDS}
+                                results.append(_compact_item(info, fields=eff_fields, omit_defaults=eff_omit_defaults))
+                            return json.dumps({
+                                "success": True,
+                                "document": doc.Name,
+                                "engine": "xml",
+                                "paragraphs": results,
+                            }, ensure_ascii=False)
+            except Exception:
+                results = []
+
         table_starts = None
         # One span instead of doc.Paragraphs(i) per index (each is O(i) in Word).
         span = doc.Range(doc.Paragraphs(start_paragraph).Range.Start,
@@ -674,6 +760,7 @@ async def word_live_get_paragraph_format(
         return json.dumps({
             "success": True,
             "document": doc.Name,
+            "engine": "com_fallback",
             "paragraphs": results,
         }, ensure_ascii=False)
 
@@ -1644,27 +1731,101 @@ async def word_live_get_undo_history(
         return json.dumps({"error": describe_error(e)})
 
 
+async def word_live_audit_document(
+    filename: Optional[str] = None,
+    include_details: Optional[List[str]] = None,
+    max_fonts: int = 15,
+    max_colors: int = 20,
+) -> str:
+    """[Windows only] Run a fast in-memory structural audit on an open Word document via WordOpenXML.
+
+    Reads the document's Flat-OPC XML directly from Word COM (``doc.WordOpenXML``) without
+    modifying the document or touching files on disk, making it safe for unsaved documents
+    (e.g., ``Document1``) and OneDrive/SharePoint files.
+
+    Args:
+        filename: Document name or path (None = active document).
+        include_details: Optional subset of sections to include:
+            ``"sections"``, ``"fonts"``, ``"colors"``, ``"tables"``, ``"images"``.
+            Defaults to all sections when None.
+        max_fonts: Maximum number of font usage entries to return (default 15).
+        max_colors: Maximum number of color entries per category (default 20).
+
+    Returns:
+        JSON summary containing ``document``, ``pages``, ``paragraphs``, ``tables``,
+        ``images``, ``sections_count``, requested detail blocks, and ``warnings``.
+    """
+    if sys.platform != "win32":
+        return json.dumps({"error": "word_live_audit_document is only available on Windows"})
+
+    try:
+        from word_document_server.core.word_com import find_document, get_word_app
+        from word_document_server.core.word_xml import audit_flat_opc, get_doc_word_open_xml
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+        xml_str = get_doc_word_open_xml(doc)
+        if not xml_str:
+            return json.dumps({
+                "error": "Could not retrieve WordOpenXML from the open document.",
+            })
+
+        audit = audit_flat_opc(
+            xml_str,
+            include_details=include_details,
+            max_fonts=max_fonts,
+            max_colors=max_colors,
+        )
+        try:
+            pages = _page_count(doc)
+        except Exception:
+            pages = None
+        try:
+            para_count = doc.Paragraphs.Count
+        except Exception:
+            para_count = audit["xml_paragraphs"]
+
+        payload = {
+            "success": True,
+            "document": doc.Name,
+            "pages": pages,
+            "paragraphs": para_count,
+            "tables": audit["tables"],
+            "images": audit["images"],
+            "sections_count": audit["sections_count"],
+        }
+        for key in ("sections", "fonts", "font_sizes_pt", "colors", "table_summaries", "image_summaries"):
+            if key in audit:
+                payload[key] = audit[key]
+        payload["warnings"] = audit["warnings"]
+        return json.dumps(payload, ensure_ascii=False)
+
+    except Exception as e:
+        return format_error_json(e, context="word_live_audit_document")
+
+
 async def word_live_diagnose_layout(
     filename: str = None,
 ) -> str:
     """[Requires Word open — Windows or macOS] Scan an open Word document for common layout problems.
 
-    Performs a single-pass scan of all paragraphs and reports issues that cause
-    unexpected layout behavior (empty pages, content pushed to wrong page, etc.).
+    On Windows, uses a single-IPC ``WordOpenXML`` fast-path (``engine="xml"``) with automatic
+    fallback to live COM scanning (``engine="com_fallback"``) when XML is unavailable.
 
     Checks performed:
     1. keep_with_next chains: 5+ consecutive paragraphs with keep_with_next=true
        push content to the next page as a block (severity: high).
     2. Heading styles on body text: Heading style on paragraphs >100 chars (medium).
-    3. PageBreakBefore on non-headings: may cause unexpected blank space (medium).
-    4. Manual page break count: ^m characters found via Find (info).
+    3. PageBreakBefore on non-headings: may cause unexpected blank space (medium);
+       skips ``TOC Heading`` which legitimately starts on a new page.
+    4. Manual page break count: ^m characters found via XML or Find (info).
     5. Style summary: count of paragraphs per style, flags if >50% use Heading styles.
 
     Args:
         filename: Document name or path (None = active document).
 
     Returns:
-        JSON with issues array, style_summary dict, and issue_count.
+        JSON with issues array, style_summary dict, issue_count, and ``engine``.
     """
     if _MAC_AVAILABLE:
         from word_document_server.core.word_mac import mac_diagnose_layout
@@ -1679,86 +1840,167 @@ async def word_live_diagnose_layout(
         app = get_word_app()
         doc = find_document(app, filename)
 
-        issues = []
-        style_counts = {}
+        def _evaluate_rows(rows):
+            issues_out = []
+            style_counts_out = {}
+            kwn_chain_start = None
+            kwn_chain_len = 0
+            manual_breaks_out = 0
+
+            for idx, style_name, text, kwn, pbb, mbreaks, is_row_end in rows:
+                if is_row_end:
+                    if kwn_chain_start is not None and kwn_chain_len >= 5:
+                        issues_out.append({
+                            "type": "keep_with_next_chain",
+                            "severity": "high",
+                            "start_paragraph": kwn_chain_start,
+                            "end_paragraph": kwn_chain_start + kwn_chain_len - 1,
+                            "length": kwn_chain_len,
+                            "detail": f"{kwn_chain_len} consecutive keep_with_next paragraphs (may push content to next page)",
+                        })
+                    kwn_chain_start = None
+                    kwn_chain_len = 0
+                    continue
+                manual_breaks_out += mbreaks
+                style_counts_out[style_name] = style_counts_out.get(style_name, 0) + 1
+                if kwn:
+                    if kwn_chain_start is None:
+                        kwn_chain_start = idx
+                        kwn_chain_len = 1
+                    else:
+                        kwn_chain_len += 1
+                else:
+                    if kwn_chain_start is not None and kwn_chain_len >= 5:
+                        issues_out.append({
+                            "type": "keep_with_next_chain",
+                            "severity": "high",
+                            "start_paragraph": kwn_chain_start,
+                            "end_paragraph": kwn_chain_start + kwn_chain_len - 1,
+                            "length": kwn_chain_len,
+                            "detail": f"{kwn_chain_len} consecutive keep_with_next paragraphs (may push content to next page)",
+                        })
+                    kwn_chain_start = None
+                    kwn_chain_len = 0
+
+                style_low = style_name.strip().lower()
+                is_heading = style_low.startswith("heading") or style_name.startswith("Başlık")
+                is_toc_heading = (style_low == "toc heading")
+                if is_heading and len(text) > 100:
+                    issues_out.append({
+                        "type": "heading_on_body_text",
+                        "severity": "medium",
+                        "paragraph": idx,
+                        "style": style_name,
+                        "text_length": len(text),
+                        "detail": f"{style_name} on {len(text)}-char paragraph (headings should be short)",
+                    })
+                if pbb and not is_heading and not is_toc_heading and idx > 1:
+                    issues_out.append({
+                        "type": "page_break_before_misuse",
+                        "severity": "medium",
+                        "paragraph": idx,
+                        "style": style_name,
+                        "detail": f"PageBreakBefore on non-heading paragraph (style: {style_name})",
+                    })
+
+            if kwn_chain_start is not None and kwn_chain_len >= 5:
+                issues_out.append({
+                    "type": "keep_with_next_chain",
+                    "severity": "high",
+                    "start_paragraph": kwn_chain_start,
+                    "end_paragraph": kwn_chain_start + kwn_chain_len - 1,
+                    "length": kwn_chain_len,
+                    "detail": f"{kwn_chain_len} consecutive keep_with_next paragraphs (may push content to next page)",
+                })
+            return issues_out, style_counts_out, manual_breaks_out
+
+        # XML fast-path (single IPC read)
+        try:
+            from word_document_server.core.word_xml import (
+                extract_body_paragraphs, get_doc_word_open_xml, parse_flat_opc,
+            )
+
+            xml_str = get_doc_word_open_xml(doc)
+            if xml_str:
+                parts = parse_flat_opc(xml_str)
+                xml_paras = extract_body_paragraphs(parts, include_row_end_marks=True)
+                rows = [
+                    (
+                        xp["index"], xp["style"], xp["text"],
+                        xp["keep_with_next"], xp["page_break_before"],
+                        xp["manual_page_breaks"], xp.get("is_row_end_mark", False),
+                    )
+                    for xp in xml_paras
+                ]
+                issues, style_counts, manual_breaks = _evaluate_rows(rows)
+                total_paras = len(xml_paras)
+                if manual_breaks > 0:
+                    issues.append({
+                        "type": "manual_page_breaks",
+                        "severity": "info",
+                        "count": manual_breaks,
+                        "detail": f"{manual_breaks} manual page break character(s) found",
+                    })
+                heading_count = sum(
+                    v for k, v in style_counts.items()
+                    if k.lower().startswith("heading") or k.startswith("Başlık")
+                )
+                if total_paras > 0 and heading_count > total_paras * 0.5:
+                    issues.append({
+                        "type": "excessive_heading_styles",
+                        "severity": "high",
+                        "heading_paragraphs": heading_count,
+                        "total_paragraphs": total_paras,
+                        "detail": f"{heading_count}/{total_paras} paragraphs use Heading styles (>50%)",
+                    })
+                return json.dumps({
+                    "success": True,
+                    "document": doc.Name,
+                    "engine": "xml",
+                    "total_paragraphs": total_paras,
+                    "issues": issues,
+                    "issue_count": len(issues),
+                    "style_summary": style_counts,
+                }, ensure_ascii=False)
+        except Exception:
+            pass
+
+        # COM fallback
         total_paras = doc.Paragraphs.Count
-
-        # Single-pass paragraph scan
-        kwn_chain_start = None
-        kwn_chain_len = 0
-
+        com_rows = []
         for i, para in enumerate(doc.Paragraphs, 1):
             fmt = para.Format
             rng = para.Range
-            text = rng.Text.rstrip("\r\x07")
+            raw_txt = rng.Text
+            is_row_end = False
+            if raw_txt == "\r\x07":
+                try:
+                    is_row_end = (rng.Cells.Count == 0)
+                except Exception:
+                    is_row_end = False
+            text = raw_txt.rstrip("\r\x07")
             style_name = str(rng.Style) if rng.Style else "Unknown"
+            com_rows.append((i, style_name, text, bool(fmt.KeepWithNext), bool(fmt.PageBreakBefore), 0, is_row_end))
 
-            # Style summary
-            style_counts[style_name] = style_counts.get(style_name, 0) + 1
-
-            kwn = bool(fmt.KeepWithNext)
-
-            # Track keep_with_next chains
-            if kwn:
-                if kwn_chain_start is None:
-                    kwn_chain_start = i
-                    kwn_chain_len = 1
-                else:
-                    kwn_chain_len += 1
-            else:
-                if kwn_chain_start is not None and kwn_chain_len >= 5:
-                    issues.append({
-                        "type": "keep_with_next_chain",
-                        "severity": "high",
-                        "start_paragraph": kwn_chain_start,
-                        "end_paragraph": kwn_chain_start + kwn_chain_len - 1,
-                        "length": kwn_chain_len,
-                        "detail": f"{kwn_chain_len} consecutive keep_with_next paragraphs (may push content to next page)",
-                    })
-                kwn_chain_start = None
-                kwn_chain_len = 0
-
-            # Heading style on body text
-            is_heading = style_name.lower().startswith("heading") or style_name.startswith("Başlık")
-            if is_heading and len(text) > 100:
-                issues.append({
-                    "type": "heading_on_body_text",
-                    "severity": "medium",
-                    "paragraph": i,
-                    "style": style_name,
-                    "text_length": len(text),
-                    "detail": f"{style_name} on {len(text)}-char paragraph (headings should be short)",
-                })
-
-            # PageBreakBefore on non-heading
-            if bool(fmt.PageBreakBefore) and not is_heading and i > 1:
-                issues.append({
-                    "type": "page_break_before_misuse",
-                    "severity": "medium",
-                    "paragraph": i,
-                    "style": style_name,
-                    "detail": f"PageBreakBefore on non-heading paragraph (style: {style_name})",
-                })
-
-        # Flush final chain
-        if kwn_chain_start is not None and kwn_chain_len >= 5:
-            issues.append({
-                "type": "keep_with_next_chain",
-                "severity": "high",
-                "start_paragraph": kwn_chain_start,
-                "end_paragraph": kwn_chain_start + kwn_chain_len - 1,
-                "length": kwn_chain_len,
-                "detail": f"{kwn_chain_len} consecutive keep_with_next paragraphs (may push content to next page)",
-            })
+        issues, style_counts, _ = _evaluate_rows(com_rows)
 
         # Manual page break count via Find
         manual_breaks = 0
         try:
             find_rng = doc.Content.Duplicate
             find_rng.Find.ClearFormatting()
+            prev_end = -1
+            doc_end = getattr(doc.Content, "End", None)
             while find_rng.Find.Execute(FindText="^m", Forward=True, Wrap=0):
+                cur_end = getattr(find_rng, "End", None)
+                if not isinstance(cur_end, int) or cur_end <= prev_end:
+                    break
                 manual_breaks += 1
-                find_rng.SetRange(find_rng.End, doc.Content.End)
+                prev_end = cur_end
+                if isinstance(doc_end, int):
+                    find_rng.SetRange(cur_end, doc_end)
+                else:
+                    break
         except Exception:
             pass
         if manual_breaks > 0:
@@ -1769,7 +2011,6 @@ async def word_live_diagnose_layout(
                 "detail": f"{manual_breaks} manual page break character(s) found",
             })
 
-        # Flag if >50% paragraphs use Heading styles
         heading_count = sum(v for k, v in style_counts.items()
                            if k.lower().startswith("heading") or k.startswith("Başlık"))
         if total_paras > 0 and heading_count > total_paras * 0.5:
@@ -1784,6 +2025,7 @@ async def word_live_diagnose_layout(
         return json.dumps({
             "success": True,
             "document": doc.Name,
+            "engine": "com_fallback",
             "total_paragraphs": total_paras,
             "issues": issues,
             "issue_count": len(issues),
