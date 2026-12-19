@@ -193,7 +193,7 @@ These require Microsoft Word to be running, on Windows (COM automation) or macOS
 | `word_live_update_fields` | Refresh all document fields, `StoryRanges`, shapes, TOCs, and Tables of Figures |
 | `word_live_insert_toc` | Insert, list, delete, or replace a Table of Contents, List of Figures, or List of Tables |
 | `word_live_manage_style` | List, inspect, create, update, or safely delete Word styles (`outline_level`, `tab_stops`, numbering layout) |
-| `word_live_manage_images` | List (with DPI/crop/wrap/alt), resize, crop (cm/percent/`trim_whitespace`), `set_layout` (inline/floating/alignment/`z_order`), replace, reset, `set_alt_text`, or delete images |
+| `word_live_manage_images` | Full image suite: `list`, `resize`, `crop`, `set_layout`, `replace`, `reset`, `set_alt_text`, `rotate`, `flip`, `adjust`, `style`, `extract`, `compress`, `delete`, plus batch `operations` / `apply_to_all` |
 | `word_live_manage_footnotes` | List, add, update, or delete footnotes in real time |
 | `word_live_manage_hyperlinks` | List, add, update, or delete external and internal hyperlinks |
 | `word_live_manage_shapes` | List, extract text from, or delete floating shapes and textboxes (`shape_index` / `shape_indices`) |

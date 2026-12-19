@@ -21,6 +21,7 @@ PIC_NS = "http://schemas.openxmlformats.org/drawingml/2006/picture"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 V_NS = "urn:schemas-microsoft-com:vml"
 MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+RELS_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 
 NS = {
     "pkg": PKG_NS,
@@ -37,6 +38,9 @@ TWIPS_PER_PT = 20.0
 TWIPS_PER_CM = 1440.0 / 2.54
 EMU_PER_CM = 360000.0
 PT_PER_CM = 72.0 / 2.54
+
+_R_EMBED = f"{{{R_NS}}}embed"
+_R_ID = f"{{{R_NS}}}id"
 
 _W_VAL = f"{{{W_NS}}}val"
 _W_W = f"{{{W_NS}}}w"
@@ -181,25 +185,160 @@ def parse_flat_opc(xml_str: str) -> Dict[str, etree._Element]:
 
 def extract_binary_images(xml_str: str) -> List[bytes]:
     """Extract and base64-decode image ``<pkg:binaryData>`` blobs from Flat-OPC XML."""
+    return [entry["bytes"] for entry in extract_image_entries(xml_str)]
+
+
+def _normalize_media_path(target: str) -> str:
+    norm = target.replace("\\", "/").strip()
+    if norm.startswith("/"):
+        return norm.lower()
+    if norm.startswith("../"):
+        norm = norm.lstrip("./")
+    if norm.startswith("word/"):
+        return "/" + norm.lower()
+    return "/word/" + norm.lstrip("./").lower()
+
+
+def extract_image_entries(xml_str: str) -> List[Dict[str, Any]]:
+    """Extract images in document order with ``r:embed`` / ``r:id`` relationship resolution.
+
+    Returns a list of dicts: ``{"r_id", "is_inline", "name", "target", "content_type", "bytes"}``.
+    Falls back to returning ``<pkg:binaryData>`` media parts in package order when
+    ``/word/document.xml`` or its ``.rels`` part is absent (e.g. minimal single-image snippets).
+    """
     if not isinstance(xml_str, str) or "<" not in xml_str:
         return []
     parser = etree.XMLParser(resolve_entities=False, huge_tree=True)
     root = etree.fromstring(xml_str.encode("utf-8"), parser=parser)
-    blobs: List[bytes] = []
     if root.tag != f"{{{PKG_NS}}}package":
-        return blobs
+        return []
+
+    media_by_path: Dict[str, Tuple[str, str, bytes]] = {}
+    media_ordered: List[Dict[str, Any]] = []
+    rels: Dict[str, str] = {}
+    doc_el: Optional[etree._Element] = None
+
     for part in root.findall(f"{{{PKG_NS}}}part"):
+        pname = part.get(f"{{{PKG_NS}}}name") or ""
+        pname_low = pname.lower()
         ctype = (part.get(f"{{{PKG_NS}}}contentType") or "").lower()
-        name = (part.get(f"{{{PKG_NS}}}name") or "").lower()
-        if not (ctype.startswith("image/") or "/word/media/" in name or name.startswith("word/media/")):
+
+        if pname_low.endswith("document.xml.rels"):
+            xml_data = part.find(f"{{{PKG_NS}}}xmlData")
+            if xml_data is not None and len(xml_data) > 0:
+                rels_root = xml_data[0]
+                for rel in rels_root.iter(f"{{{RELS_NS}}}Relationship"):
+                    rid = rel.get("Id")
+                    tgt = rel.get("Target")
+                    if rid and tgt:
+                        rels[rid] = tgt
             continue
-        bdata = part.find(f"{{{PKG_NS}}}binaryData")
-        if bdata is not None and bdata.text:
-            try:
-                blobs.append(base64.b64decode("".join(bdata.text.split())))
-            except Exception:
+
+        if pname_low == "/word/document.xml":
+            xml_data = part.find(f"{{{PKG_NS}}}xmlData")
+            if xml_data is not None and len(xml_data) > 0:
+                doc_el = xml_data[0]
+            continue
+
+        if ctype.startswith("image/") or "/word/media/" in pname_low or pname_low.startswith("word/media/"):
+            bdata = part.find(f"{{{PKG_NS}}}binaryData")
+            if bdata is not None and bdata.text:
+                try:
+                    raw = base64.b64decode("".join(bdata.text.split()))
+                except Exception:
+                    continue
+                norm = _normalize_media_path(pname)
+                media_by_path[norm] = (pname, ctype, raw)
+                media_ordered.append({
+                    "r_id": None,
+                    "is_inline": None,
+                    "name": "",
+                    "target": pname,
+                    "content_type": ctype,
+                    "bytes": raw,
+                })
+
+    if doc_el is not None and rels and media_by_path:
+        entries: List[Dict[str, Any]] = []
+        for node in doc_el.iter():
+            tag = node.tag
+            if tag == f"{{{WP_NS}}}inline":
+                is_inline = True
+            elif tag == f"{{{WP_NS}}}anchor":
+                is_inline = False
+            elif tag == f"{{{W_NS}}}pict":
+                imdata = node.find(f".//{{{V_NS}}}imagedata")
+                if imdata is None:
+                    continue
+                rid = imdata.get(_R_ID) or imdata.get(_R_EMBED)
+                if not rid or rid not in rels:
+                    continue
+                tgt = rels[rid]
+                hit = media_by_path.get(_normalize_media_path(tgt))
+                if hit is None:
+                    continue
+                orig_name, ctype, raw = hit
+                entries.append({
+                    "r_id": rid,
+                    "is_inline": False,
+                    "name": "",
+                    "target": orig_name,
+                    "content_type": ctype,
+                    "bytes": raw,
+                })
                 continue
-    return blobs
+            else:
+                continue
+
+            blip = node.find(f".//{{{A_NS}}}blip")
+            if blip is None:
+                continue
+            rid = blip.get(_R_EMBED) or blip.get(_R_ID)
+            if not rid or rid not in rels:
+                continue
+            tgt = rels[rid]
+            hit = media_by_path.get(_normalize_media_path(tgt))
+            if hit is None:
+                continue
+            orig_name, ctype, raw = hit
+            docpr = node.find(f"{{{WP_NS}}}docPr")
+            dname = (docpr.get("name") or "") if docpr is not None else ""
+            entries.append({
+                "r_id": rid,
+                "is_inline": is_inline,
+                "name": dname,
+                "target": orig_name,
+                "content_type": ctype,
+                "bytes": raw,
+            })
+        if entries:
+            return entries
+
+    return media_ordered
+
+
+def extract_target_image(
+    xml_str: str,
+    *,
+    is_inline: Optional[bool] = None,
+    ordinal_in_kind: int = 1,
+    shape_name: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve the exact image entry matching ``shape_name`` or ``(is_inline, ordinal_in_kind)``."""
+    entries = extract_image_entries(xml_str)
+    if not entries:
+        return None
+    if shape_name:
+        for entry in entries:
+            if entry.get("name") and entry["name"] == shape_name:
+                return entry
+    if is_inline is not None:
+        filtered = [e for e in entries if e.get("is_inline") is is_inline]
+        if filtered:
+            idx = min(max(1, ordinal_in_kind), len(filtered)) - 1
+            return filtered[idx]
+    idx = min(max(1, ordinal_in_kind), len(entries)) - 1
+    return entries[idx]
 
 
 def _extract_rpr_props(rpr: Optional[etree._Element]) -> Dict[str, Any]:
@@ -490,6 +629,7 @@ def parse_styles_and_numbering(
                 raw_table_styles[sid] = {
                     "name": _normalize_table_style_name(sid, raw_name),
                     "borders": _extract_tbl_borders(st.find(f"{{{W_NS}}}tblPr/{{{W_NS}}}tblBorders")),
+                    "ppr": _extract_ppr_props(st.find(f"{{{W_NS}}}pPr")),
                 }
                 if bo_val:
                     table_based_on[sid] = bo_val
@@ -525,14 +665,16 @@ def parse_styles_and_numbering(
         if sid in table_styles:
             return table_styles[sid]
         if sid in visiting or sid not in raw_table_styles:
-            return {"name": _normalize_table_style_name(sid, None), "borders": {}}
+            return {"name": _normalize_table_style_name(sid, None), "borders": {}, "ppr": {}}
         visiting.add(sid)
         parent_id = table_based_on.get(sid)
-        base = _resolve_table(parent_id, visiting) if parent_id else {"name": sid, "borders": {}}
+        base = _resolve_table(parent_id, visiting) if parent_id else {"name": sid, "borders": {}, "ppr": {}}
         own = raw_table_styles[sid]
         merged_borders = dict(base.get("borders") or {})
         merged_borders.update(own.get("borders") or {})
-        entry = {"name": own["name"], "borders": merged_borders}
+        merged_ppr = dict(base.get("ppr") or {})
+        merged_ppr.update(own.get("ppr") or {})
+        entry = {"name": own["name"], "borders": merged_borders, "ppr": merged_ppr}
         table_styles[sid] = entry
         visiting.discard(sid)
         return entry
@@ -895,28 +1037,33 @@ def extract_body_paragraphs(
                 cur_t = tbl_counter
                 ts_el = child.find(f"{{{W_NS}}}tblPr/{{{W_NS}}}tblStyle")
                 ts_name = None
+                ts_ppr: Dict[str, Any] = {}
                 if ts_el is not None and ts_el.get(_W_VAL):
                     ts_id = ts_el.get(_W_VAL) or ""
                     ts_info = table_styles.get(ts_id)
                     ts_name = ts_info["name"] if ts_info else _normalize_table_style_name(ts_id, None)
+                    if ts_info and ts_info.get("ppr"):
+                        ts_ppr = ts_info["ppr"]
                 for row_num, tr in enumerate(child.findall(f"{{{W_NS}}}tr"), 1):
                     for col_num, tc in enumerate(tr.findall(f"{{{W_NS}}}tc"), 1):
                         _walk_container(tc, True, cur_t, row_num, col_num, ts_name)
                     if include_row_end_marks:
+                        rem_base = dict(resolved_styles.get(default_style_id) or {})
+                        rem_base.update(ts_ppr)
                         out.append({
                             "index": len(out) + 1,
                             "text": "",
-                            "style": "Normal",
+                            "style": ts_name or "Normal",
                             "font_name": "",
                             "font_size": None,
                             "bold": False,
                             "italic": False,
                             "font_color": None,
                             "alignment": "left",
-                            "space_before_pt": 0.0,
-                            "space_after_pt": 0.0,
-                            "line_spacing": 12.0,
-                            "line_spacing_rule": "single",
+                            "space_before_pt": float(rem_base.get("space_before_pt") or 0.0),
+                            "space_after_pt": float(rem_base.get("space_after_pt") or 0.0),
+                            "line_spacing": float(rem_base.get("line_spacing") or 12.0),
+                            "line_spacing_rule": rem_base.get("line_spacing_rule") or "single",
                             "page_break_before": False,
                             "keep_with_next": False,
                             "keep_together": False,

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-19
+
+### Added
+- **`word_live_manage_images` Stage B & batch mode (tool count unchanged: 131 total / 56 live):**
+  - `rotate` / `flip`: Clockwise rotation (`rotation_mode="relative"|"absolute"`) and horizontal/vertical flip. Floating shapes use Word COM (`Rotation`/`Flip`); inline images with `keep_inline=True` transform the exact target image resolved via `r:embed` in Pillow (swapping displayed width/height on 90°/270° and clamping to section content width); `keep_inline=False` converts via `ConvertToShape` and returns `new_image_index`.
+  - `adjust`: `brightness` (`0.0–1.0`), `contrast` (`0.0–1.0`), `color_mode` (`automatic`, `grayscale`, `black_and_white`, `washout`), and `transparent_color` (`#RRGGBB` or `"none"`).
+  - `style`: Border (`border_color`, `border_width_pt`, `border_dash`), `shadow` (`shadow_blur_pt`, `shadow_transparency`), `glow` (`glow_radius_pt`, `glow_color`), and `soft_edge_pt`, each guarded individually with `warnings`.
+  - `extract`: Export the exact target image resolved via `r:embed` to `output_path` with optional Pillow `apply_crop=True`.
+  - `compress`: Downscale-only compression to `max_dpi` at displayed size, optional `bake_crop=True` (resetting `Crop* = 0`), alpha-preserving PNG vs JPEG (`force_jpeg`), and `skip_if_smaller=True`.
+  - Batch execution via `operations` and `apply_to_all=True` (descending order for `delete` and inline <-> floating conversions) inside one `undo_record` with `suppress_screen_update=True` restored in `finally`.
+- **`word_document_server/core/word_xml.py`:** Added `extract_image_entries` and `extract_target_image` for `r:embed` / `r:id` relationship-based image lookup shared across `list`, `crop`, `rotate`, `flip`, `extract`, and `compress`.
+
+### Fixed
+- **`word_xml.py` row-end mark parity:** Synthetic `is_row_end_mark=True` rows now inherit table style name and paragraph spacing (`space_before_pt`, `space_after_pt`, `line_spacing`, `line_spacing_rule`) from `<w:tblStyle>` / default style while keeping `diagnose_layout` skip behavior unchanged.
+- **`word_live_add_table`:** Clears inherited `table.Range.ParagraphFormat.PageBreakBefore = False` after table creation without calling `doc.Styles` when `style=None`.
+
 ## [2.4.0] - 2026-12-19
 
 ### Added

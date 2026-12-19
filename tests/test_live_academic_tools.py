@@ -3316,6 +3316,431 @@ class TestLiveAcademicTools(unittest.TestCase):
         self.assertEqual(new_ishp.AlternativeText, "Architecture overview")
         self.assertEqual(new_ishp.Width, 200.0)
 
+    def _make_two_image_opc_xml(self):
+        import base64
+        import io
+        from PIL import Image
+
+        def _png_b64(size, color):
+            im = Image.new("RGB", size, color)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            raw = buf.getvalue()
+            return raw, base64.b64encode(raw).decode("ascii")
+
+        raw1, b64_1 = _png_b64((60, 40), (255, 0, 0))   # image #1: red 60x40
+        raw2, b64_2 = _png_b64((100, 50), (0, 0, 255))  # image #2: blue 100x50
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+        <pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+          <pkg:part pkg:name="/word/_rels/document.xml.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+            <pkg:xmlData>
+              <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+                <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image2.png"/>
+              </Relationships>
+            </pkg:xmlData>
+          </pkg:part>
+          <pkg:part pkg:name="/word/media/image1.png" pkg:contentType="image/png"><pkg:binaryData>{b64_1}</pkg:binaryData></pkg:part>
+          <pkg:part pkg:name="/word/media/image2.png" pkg:contentType="image/png"><pkg:binaryData>{b64_2}</pkg:binaryData></pkg:part>
+          <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+            <pkg:xmlData>
+              <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                          xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                <w:body>
+                  <w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="PicOne"/><a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r></w:p>
+                  <w:p><w:r><w:drawing><wp:inline><wp:docPr id="2" name="PicTwo"/><a:blip r:embed="rId2"/></wp:inline></w:drawing></w:r></w:p>
+                </w:body>
+              </w:document>
+            </pkg:xmlData>
+          </pkg:part>
+        </pkg:package>"""
+        return xml, raw1, raw2
+
+    def test_v250_manage_images_rotate_flip_r_embed_and_com(self):
+        xml, _raw1, _raw2 = self._make_two_image_opc_xml()
+        app, doc = self._mock_com()
+        ps = SimpleNamespace(PageWidth=595.0, LeftMargin=72.0, RightMargin=72.0)
+        doc.Sections.return_value = SimpleNamespace(PageSetup=ps)
+        doc.WordOpenXML = xml
+
+        def _make_inline(name, w, h):
+            s = MagicMock()
+            s.Type = 3
+            s.Name = name
+            s.Width = w
+            s.Height = h
+            s.Title = ""
+            s.AlternativeText = ""
+            s.Range.WordOpenXML = xml  # full doc XML to prove r:embed picks image #2!
+            s.Range.Sections.return_value = SimpleNamespace(PageSetup=ps)
+            s.Range.ParagraphFormat = SimpleNamespace(Alignment=0)
+            s.Range.Duplicate.InlineShapes.AddPicture.return_value = MagicMock(Type=3, Width=h, Height=w, Name=name)
+            return s
+
+        ishp1 = _make_inline("PicOne", 120.0, 80.0)
+        ishp2 = _make_inline("PicTwo", 200.0, 100.0)
+
+        fshp = MagicMock()
+        fshp.Type = 13
+        fshp.Name = "FloatPic"
+        fshp.Rotation = 30.0
+        doc.InlineShapes = [ishp1, ishp2]
+        doc.Shapes = [fshp]
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            # Floating COM rotate (relative & absolute) + flip
+            r_rel = _call_tool(live_tools.word_live_manage_images(action="rotate", image_index=3, angle_deg=90))
+            r_abs = _call_tool(live_tools.word_live_manage_images(action="rotate", image_index=3, angle_deg=-90, rotation_mode="absolute"))
+            r_flp = _call_tool(live_tools.word_live_manage_images(action="flip", image_index=3, flip="horizontal"))
+            # Inline keep_inline=True rotates image #2 (100x50 blue -> 50x100) via r:embed
+            r_inl = _call_tool(live_tools.word_live_manage_images(action="rotate", image_index=2, angle_deg=90, keep_inline=True))
+            # Inline keep_inline=False converts to Shape
+            conv = MagicMock(Type=13, Name="Converted", Rotation=0.0)
+            def _to_shape():
+                doc.InlineShapes = [ishp1]
+                doc.Shapes = [fshp, conv]
+                return conv
+            ishp2.ConvertToShape.side_effect = _to_shape
+            r_conv = _call_tool(live_tools.word_live_manage_images(action="rotate", image_index=2, angle_deg=180, keep_inline=False))
+
+        self.assertTrue(r_rel.get("success"), r_rel)
+        self.assertEqual(r_rel["rotation_deg"], 120.0)
+        self.assertEqual(r_abs["rotation_deg"], 270.0)
+        self.assertTrue(r_flp.get("success"), r_flp)
+        fshp.Flip.assert_called_once_with(0)
+        self.assertTrue(r_inl.get("success"), r_inl)
+        self.assertTrue(r_inl["is_inline"])
+        self.assertEqual(r_inl["pixel_size"], [50, 100])  # image #2 swapped from 100x50!
+        self.assertTrue(r_conv.get("success"), r_conv)
+        self.assertTrue(r_conv["converted"])
+        self.assertFalse(r_conv["is_inline"])
+        self.assertEqual(r_conv["new_image_index"], 3)
+
+        # Verify _find_index matches fresh COM proxies after ConvertToInlineShape() and ConvertToShape()
+        i_a = MagicMock(Type=3, Range=SimpleNamespace(Start=100, End=101))
+        i_b = MagicMock(Type=3, Range=SimpleNamespace(Start=200, End=201))
+        flt_src = MagicMock(Type=13, ID=77, Name="MovedPic", Anchor=SimpleNamespace(Start=10), Left=0.0, Top=0.0)
+        conv_ret_proxy = MagicMock(Type=3, Range=SimpleNamespace(Start=10, End=11))
+        conv_list_proxy = MagicMock(Type=3, Range=SimpleNamespace(Start=10, End=11))  # distinct proxy!
+        conv_ret_proxy.Range.ParagraphFormat = SimpleNamespace(Alignment=0)
+
+        def _convert_to_inl():
+            doc.InlineShapes = [conv_list_proxy, i_a, i_b]
+            doc.Shapes = []
+            return conv_ret_proxy
+
+        flt_src.ConvertToInlineShape.side_effect = _convert_to_inl
+        doc.InlineShapes = [i_a, i_b]
+        doc.Shapes = [flt_src]
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_back = _call_tool(live_tools.word_live_manage_images(
+                action="set_layout", image_index=3, wrap_type="inline",
+            ))
+
+        self.assertTrue(r_back.get("success"), r_back)
+        self.assertTrue(r_back["converted"])
+        self.assertTrue(r_back["is_inline"])
+        self.assertEqual(r_back["new_image_index"], 1)  # NOT 3!
+
+        # Convert back to floating with distinct Shape proxies matched by ID
+        shp_ret_proxy = MagicMock(Type=13, ID=99, Name="NewFloat", WrapFormat=SimpleNamespace(Type=0))
+        shp_list_proxy = MagicMock(Type=13, ID=99, Name="NewFloat", WrapFormat=SimpleNamespace(Type=0))
+        shp_other = MagicMock(Type=13, ID=55, Name="OtherFloat", WrapFormat=SimpleNamespace(Type=0))
+
+        def _convert_to_flt():
+            doc.InlineShapes = [i_a, i_b]
+            doc.Shapes = [shp_other, shp_list_proxy]
+            return shp_ret_proxy
+
+        conv_list_proxy.ConvertToShape.side_effect = _convert_to_flt
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_to_flt = _call_tool(live_tools.word_live_manage_images(
+                action="set_layout", image_index=1, wrap_type="square",
+            ))
+        self.assertTrue(r_to_flt.get("success"), r_to_flt)
+        self.assertEqual(r_to_flt["new_image_index"], 4)  # 2 inline + 2nd floating
+
+    def test_v250_manage_images_adjust_and_style(self):
+        class _ComPictureFormat:
+            def __init__(self):
+                self.Brightness = 0.5
+                self.Contrast = 0.5
+                self._color_type = 1
+                self.TransparentBackground = 0
+                self.TransparencyColor = 0
+
+            @property
+            def ColorType(self):
+                return self._color_type
+
+            @ColorType.setter
+            def ColorType(self, val):
+                self._color_type = val
+                # Simulate Word COM resetting Brightness/Contrast when ColorType changes
+                self.Brightness = 0.5
+                self.Contrast = 0.5
+
+        app, doc = self._mock_com()
+        shp = MagicMock()
+        shp.Type = 13
+        shp.PictureFormat = _ComPictureFormat()
+        shp.Line = MagicMock()
+        shp.Shadow = MagicMock()
+        shp.Glow = MagicMock()
+        shp.SoftEdge = MagicMock()
+        doc.InlineShapes = []
+        doc.Shapes = [shp]
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_bad = _call_tool(live_tools.word_live_manage_images(action="adjust", image_index=1, brightness=1.5))
+            r_adj = _call_tool(live_tools.word_live_manage_images(
+                action="adjust", image_index=1,
+                brightness=0.7, contrast=0.65, color_mode="grayscale", transparent_color="#00FF00",
+            ))
+            r_untr = _call_tool(live_tools.word_live_manage_images(
+                action="adjust", image_index=1, transparent_color="none",
+            ))
+            r_sty = _call_tool(live_tools.word_live_manage_images(
+                action="style", image_index=1,
+                border_color="#1F4E79", border_width_pt=1.5, border_dash="dash",
+                shadow=True, glow_radius_pt=5.0, glow_color="#FF0000", soft_edge_pt=2.5,
+            ))
+            r_noborder = _call_tool(live_tools.word_live_manage_images(
+                action="style", image_index=1, border_color="none",
+            ))
+
+        self.assertIn("error", r_bad)
+        self.assertTrue(r_adj.get("success"), r_adj)
+        self.assertEqual(r_adj["brightness"], 0.7)
+        self.assertEqual(r_adj["contrast"], 0.65)
+        self.assertEqual(r_adj["color_mode"], "grayscale")
+        self.assertEqual(shp.PictureFormat.Brightness, 0.7)
+        self.assertEqual(shp.PictureFormat.Contrast, 0.65)
+        self.assertEqual(shp.PictureFormat.ColorType, 2)
+        self.assertEqual(shp.PictureFormat.TransparencyColor, 0x00FF00)
+        self.assertFalse(r_untr["transparent_background"])
+        self.assertTrue(r_sty.get("success"), r_sty)
+        self.assertEqual(shp.Line.Weight, 1.5)
+        self.assertEqual(shp.Line.DashStyle, 4)
+        self.assertEqual(shp.Shadow.Visible, -1)
+        self.assertEqual(shp.Glow.Radius, 5.0)
+        self.assertEqual(shp.SoftEdge.Radius, 2.5)
+        self.assertTrue(r_noborder.get("success"), r_noborder)
+        self.assertEqual(shp.Line.Visible, 0)
+
+    def test_v250_manage_images_extract_and_compress(self):
+        import base64
+        import io
+        import os
+        import tempfile
+        from PIL import Image
+
+        xml, _raw1, raw2 = self._make_two_image_opc_xml()
+        app, doc = self._mock_com()
+        doc.WordOpenXML = xml
+
+        ishp1 = MagicMock(Type=3, Name="PicOne", Width=120.0, Height=80.0, ScaleWidth=100.0, ScaleHeight=100.0)
+        ishp1.Range.WordOpenXML = xml
+        ishp1.PictureFormat = SimpleNamespace(CropLeft=0.0, CropRight=0.0, CropTop=0.0, CropBottom=0.0)
+
+        ishp2 = MagicMock(Type=3, Name="PicTwo", Width=100.0, Height=50.0, ScaleWidth=100.0, ScaleHeight=100.0)
+        ishp2.Range.WordOpenXML = xml
+        # 10% crop on left/right of original 100pt width (10px off 100px each side -> 80x50)
+        ishp2.PictureFormat = SimpleNamespace(CropLeft=10.0, CropRight=10.0, CropTop=0.0, CropBottom=0.0)
+        ishp2.ScaleWidth = 80.0  # makes orig_w = (100 / 0.8) + 20 = ... use uncropped scale calc:
+        ishp2.Width = 80.0
+        ishp2.ScaleWidth = 100.0
+
+        doc.InlineShapes = [ishp1, ishp2]
+        doc.Shapes = []
+
+        # Large noisy PNG for downscale compress test
+        big_im = Image.new("RGB", (1200, 900))
+        big_im.putdata([(i % 256, (i * 3) % 256, (i * 7) % 256) for i in range(1200 * 900)])
+        big_buf = io.BytesIO()
+        big_im.save(big_buf, format="PNG")
+        big_b64 = base64.b64encode(big_buf.getvalue()).decode("ascii")
+        big_xml = (
+            '<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">'
+            '<pkg:part pkg:name="/word/media/image1.png" pkg:contentType="image/png">'
+            f'<pkg:binaryData>{big_b64}</pkg:binaryData></pkg:part></pkg:package>'
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "pic2_cropped.png")
+            with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+                 patch("word_document_server.core.word_com.find_document", return_value=doc), \
+                 patch("word_document_server.core.word_com.undo_record"):
+                # Extract image #2 with apply_crop=True (must NOT pick red image #1!)
+                r_ext = _call_tool(live_tools.word_live_manage_images(
+                    action="extract", image_index=2, output_path=out_path, apply_crop=True,
+                ))
+                # Small image skip_if_smaller (no crop, already smaller than target DPI)
+                ishp1.Width = 200.0
+                ishp1.Height = 133.0
+                r_skip = _call_tool(live_tools.word_live_manage_images(
+                    action="compress", image_index=1, max_dpi=150, skip_if_smaller=True,
+                ))
+                # Big image downscaled to 150 DPI at 2 in x 1.5 in (= 300x225 px) + bake_crop=True
+                big_ishp = MagicMock(Type=3, Name="BigPic", Width=144.0, Height=108.0, ScaleWidth=100.0, ScaleHeight=100.0, Title="Big", AlternativeText="Alt")
+                big_ishp.Range.WordOpenXML = big_xml
+                big_ishp.Range.ParagraphFormat = SimpleNamespace(Alignment=0)
+                big_ishp.PictureFormat = SimpleNamespace(CropLeft=12.0, CropRight=12.0, CropTop=0.0, CropBottom=0.0)
+                repl_obj = MagicMock(Type=3, Width=144.0, Height=108.0)
+                repl_obj.PictureFormat = SimpleNamespace(CropLeft=12.0, CropRight=12.0, CropTop=0.0, CropBottom=0.0)
+                big_ishp.Range.Duplicate.InlineShapes.AddPicture.return_value = repl_obj
+                doc.InlineShapes = [big_ishp]
+                r_comp = _call_tool(live_tools.word_live_manage_images(
+                    action="compress", image_index=1, max_dpi=150, jpeg_quality=80, bake_crop=True,
+                ))
+
+            with Image.open(out_path) as extracted:
+                self.assertEqual(extracted.size, (80, 50))
+                self.assertEqual(extracted.getpixel((40, 25)), (0, 0, 255))  # blue image #2!
+
+        self.assertTrue(r_ext.get("success"), r_ext)
+        self.assertTrue(r_ext["applied_crop"])
+        self.assertTrue(r_skip.get("success"), r_skip)
+        self.assertTrue(r_skip["skipped"])
+        self.assertTrue(r_comp.get("success"), r_comp)
+        self.assertFalse(r_comp["skipped"])
+        self.assertLessEqual(r_comp["new_px"][0], 300)
+        self.assertLess(r_comp["new_bytes"], r_comp["old_bytes"])
+        self.assertTrue(r_comp["baked_crop"])
+        self.assertEqual(repl_obj.PictureFormat.CropLeft, 0.0)
+        self.assertEqual(repl_obj.PictureFormat.CropRight, 0.0)
+
+    def test_v250_manage_images_batch_operations_and_apply_to_all(self):
+        app, doc = self._mock_com()
+        app.ScreenUpdating = True
+        s1 = MagicMock(Type=13, Name="S1")
+        s1.PictureFormat = SimpleNamespace(Brightness=0.5, Contrast=0.5, ColorType=1, TransparentBackground=0)
+        s2 = MagicMock(Type=13, Name="S2")
+        s2.PictureFormat = SimpleNamespace(Brightness=0.5, Contrast=0.5, ColorType=1, TransparentBackground=0)
+        doc.InlineShapes = []
+        doc.Shapes = [s1, s2]
+
+        del_order = []
+        s1.Delete.side_effect = lambda: del_order.append("S1")
+        s2.Delete.side_effect = lambda: del_order.append("S2")
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record") as mock_undo:
+            r_ops = _call_tool(live_tools.word_live_manage_images(
+                operations=[
+                    {"action": "adjust", "image_index": 1, "brightness": 0.8},
+                    {"action": "set_alt_text", "image_index": 2, "title": "Chart 2"},
+                ],
+                suppress_screen_update=True,
+            ))
+            self.assertTrue(r_ops.get("success"), r_ops)
+            self.assertEqual(r_ops["operations_executed"], 2)
+            mock_undo.assert_called_once_with(app, "MCP: Batch Manage Images", doc)
+            self.assertTrue(app.ScreenUpdating)
+            self.assertEqual(s1.PictureFormat.Brightness, 0.8)
+            self.assertEqual(s2.Title, "Chart 2")
+
+            mock_undo.reset_mock()
+            r_all_del = _call_tool(live_tools.word_live_manage_images(
+                action="delete", apply_to_all=True, suppress_screen_update=True,
+            ))
+
+        self.assertTrue(r_all_del.get("success"), r_all_del)
+        self.assertEqual(del_order, ["S2", "S1"])  # descending order!
+        mock_undo.assert_called_once_with(app, "MCP: Batch Manage Images", doc)
+        self.assertTrue(app.ScreenUpdating)
+
+    def test_v250_add_table_clears_page_break_before_and_row_end_parity(self):
+        from word_document_server.core.word_xml import extract_body_paragraphs, parse_flat_opc
+
+        # add_table clears PageBreakBefore on table AND empty trailing paragraph without calling doc.Styles when style=None
+        app, doc = self._mock_com()
+        doc.Content.End = 20
+        doc.Tables = MagicMock()
+        doc.Tables.__iter__.return_value = iter([])
+        tbl_mock = MagicMock()
+        tbl_mock.Range.End = 50
+        tbl_mock.Range.ParagraphFormat = SimpleNamespace(PageBreakBefore=True)
+        trailing_empty = MagicMock()
+        trailing_empty.Range.Text = "\r"
+        trailing_empty.Format = SimpleNamespace(PageBreakBefore=True)
+        trailing_text = MagicMock()
+        trailing_text.Range.Text = "Keep break on real heading\r"
+        trailing_text.Format = SimpleNamespace(PageBreakBefore=True)
+        doc.Tables.Add.return_value = tbl_mock
+        doc.Range.side_effect = lambda s, e: (
+            SimpleNamespace(Paragraphs=MagicMock(return_value=trailing_empty))
+            if (s, e) == (50, 50) else MagicMock()
+        )
+
+        with patch("word_document_server.core.word_com.get_word_app", return_value=app), \
+             patch("word_document_server.core.word_com.find_document", return_value=doc), \
+             patch("word_document_server.core.word_com.undo_record"):
+            r_tbl = _call_tool(live_tools.word_live_add_table(rows=2, cols=2, style=None))
+            # Non-empty paragraph after table must retain PageBreakBefore=True
+            doc.Range.side_effect = lambda s, e: (
+                SimpleNamespace(Paragraphs=MagicMock(return_value=trailing_text))
+                if (s, e) == (50, 50) else MagicMock()
+            )
+            r_tbl2 = _call_tool(live_tools.word_live_add_table(rows=2, cols=2, style=None))
+
+        self.assertTrue(r_tbl.get("success"), r_tbl)
+        self.assertTrue(r_tbl2.get("success"), r_tbl2)
+        doc.Styles.assert_not_called()
+        self.assertFalse(tbl_mock.Range.ParagraphFormat.PageBreakBefore)
+        self.assertFalse(trailing_empty.Format.PageBreakBefore)
+        self.assertTrue(trailing_text.Format.PageBreakBefore)
+
+        # Row-end mark inherits Table Grid style and default spacing from styles.xml
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+          <pkg:part pkg:name="/word/styles.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml">
+            <pkg:xmlData>
+              <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+                  <w:name w:val="Normal"/>
+                  <w:pPr><w:spacing w:after="160" w:line="260" w:lineRule="auto"/></w:pPr>
+                </w:style>
+                <w:style w:type="table" w:styleId="TableGrid">
+                  <w:name w:val="Table Grid"/>
+                  <w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>
+                </w:style>
+              </w:styles>
+            </pkg:xmlData>
+          </pkg:part>
+          <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+            <pkg:xmlData>
+              <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                  <w:tbl>
+                    <w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr>
+                    <w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr>
+                  </w:tbl>
+                  <w:sectPr/>
+                </w:body>
+              </w:document>
+            </pkg:xmlData>
+          </pkg:part>
+        </pkg:package>"""
+        paras = extract_body_paragraphs(parse_flat_opc(xml), include_row_end_marks=True)
+        rem = paras[-1]
+        self.assertTrue(rem["is_row_end_mark"])
+        self.assertEqual(rem["style"], "Table Grid")
+        self.assertEqual(rem["space_after_pt"], 0.0)
+        self.assertEqual(rem["line_spacing_rule"], "single")
+
 
 if __name__ == "__main__":
     unittest.main()

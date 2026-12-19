@@ -2011,6 +2011,34 @@ async def word_live_add_table(
                     except Exception:
                         pass  # Style not found; proceed without
 
+                # Clear inherited PageBreakBefore on table cells and empty trailing paragraph
+                # (e.g., when inserted at end right after a heading/TOC Heading)
+                try:
+                    table.Range.ParagraphFormat.PageBreakBefore = False
+                except Exception:
+                    pass
+                try:
+                    next_p = None
+                    t_end = getattr(getattr(table, "Range", None), "End", None)
+                    if isinstance(t_end, int) and not isinstance(t_end, bool):
+                        try:
+                            next_p = doc.Range(t_end, t_end).Paragraphs(1)
+                        except Exception:
+                            next_p = None
+                    if next_p is None:
+                        p_col = getattr(getattr(table, "Range", None), "Paragraphs", None)
+                        p_cnt = getattr(p_col, "Count", None)
+                        if isinstance(p_cnt, int) and p_cnt > 0:
+                            next_p = p_col(p_cnt).Next()
+                    if next_p is not None:
+                        raw_next = getattr(getattr(next_p, "Range", None), "Text", None)
+                        if isinstance(raw_next, str):
+                            cleaned_next = raw_next.replace("\r", "").replace("\n", "").replace("\x07", "").replace("\x0c", "").strip()
+                            if cleaned_next == "" and getattr(getattr(next_p, "Format", None), "PageBreakBefore", False) in (True, -1):
+                                next_p.Format.PageBreakBefore = False
+                except Exception:
+                    pass
+
                 if data:
                     for r_idx, row_data in enumerate(data):
                         if r_idx >= rows:
@@ -4970,107 +4998,109 @@ async def word_live_manage_images(
     reset_size: bool = False,
     title: Optional[str] = None,
     alt_text: Optional[str] = None,
+    angle_deg: Optional[float] = None,
+    rotation_mode: str = "relative",
+    flip: Optional[str] = None,
+    keep_inline: bool = True,
+    brightness: Optional[float] = None,
+    contrast: Optional[float] = None,
+    color_mode: Optional[str] = None,
+    transparent_color: Optional[str] = None,
+    border_color: Optional[str] = None,
+    border_width_pt: Optional[float] = None,
+    border_dash: Optional[str] = None,
+    shadow: Optional[bool] = None,
+    shadow_blur_pt: Optional[float] = None,
+    shadow_transparency: Optional[float] = None,
+    glow_radius_pt: Optional[float] = None,
+    glow_color: Optional[str] = None,
+    soft_edge_pt: Optional[float] = None,
+    output_path: Optional[str] = None,
+    apply_crop: bool = False,
+    max_dpi: int = 150,
+    jpeg_quality: int = 85,
+    force_jpeg: bool = False,
+    bake_crop: bool = True,
+    skip_if_smaller: bool = True,
+    operations: Optional[List[Dict[str, Any]]] = None,
+    apply_to_all: bool = False,
+    suppress_screen_update: bool = True,
 ) -> str:
-    """[Windows only] Inspect, resize, crop, lay out, replace, reset, annotate, or delete images in an open Word document.
+    """[Windows only] Full lifecycle management for inline and floating images in an open Word document.
 
     Operates on both inline pictures (``doc.InlineShapes`` of picture/linked-picture type) and
     floating picture shapes (``doc.Shapes`` of picture/linked-picture type) using a unified
-    1-based index (all inline images first, then floating images). All mutating actions run
-    inside a single Word ``undo_record``.
+    1-based index (all inline images first, then floating images). All mutating operations run
+    inside a single Word ``undo_record`` (including batch ``operations`` and ``apply_to_all``).
 
-    Args:
-        filename: Document name or path (None = active document).
-        action: Operation to perform:
-            - "list": Return metadata per image including original size, crop values, rotation,
-              wrap type, title/alt text, approximate DPI (when bytes are readable), and
-              ``exceeds_content_width``.
-            - "resize": Resize the target image by ``width_cm`` and/or ``height_cm``.
-            - "delete": Remove the target image.
-            - "crop": Apply non-destructive cropping via ``PictureFormat.Crop*`` (points relative
-              to the uncropped original size) from ``crop_*_cm``, ``crop_percent`` (0-90 per side),
-              or automatic ``trim_whitespace=True`` using Pillow on in-memory ``WordOpenXML`` bytes.
-            - "set_layout": Configure wrap type (``"inline"``, ``"square"``, ``"tight"``,
-              ``"through"``, ``"top_bottom"``, ``"behind"``, ``"in_front"``), alignment
-              (``"left"``, ``"center"``, ``"right"``), floating position (``left_cm``, ``top_cm``,
-              ``relative_to``), and ``z_order``. Automatically converts inline <-> floating and
-              returns ``converted``, ``is_inline``, and ``new_image_index``.
-            - "replace": Replace the image source from ``image_path`` while preserving dimensions
-              (when ``keep_size=True`` and ``width_cm`` is omitted), wrap type/position (floating),
-              and ``Title``/``AlternativeText``.
-            - "reset": Reset crop to 0, brightness/contrast to 0.5, and color type to automatic;
-              when ``reset_size=True``, resets scale back to 100% original dimensions.
-            - "set_alt_text": Set ``Title`` and/or ``AlternativeText`` metadata.
-        image_index: 1-based image index from ``action="list"`` (unused by "list").
-        width_cm: Target width in centimeters (``resize`` and optional override for ``replace``).
-        height_cm: Target height in centimeters (``resize``).
-        lock_aspect_ratio: Preserve aspect ratio when resizing (default True).
-        crop_left_cm: Left crop in centimeters relative to original image size (``crop``).
-        crop_right_cm: Right crop in centimeters relative to original image size (``crop``).
-        crop_top_cm: Top crop in centimeters relative to original image size (``crop``).
-        crop_bottom_cm: Bottom crop in centimeters relative to original image size (``crop``).
-        crop_percent: Optional dict ``{"left", "right", "top", "bottom"}`` with percentages 0-90 (``crop``).
-        trim_whitespace: Auto-detect and crop surrounding white borders non-destructively (``crop``).
-        whitespace_tolerance: Channel difference tolerance (0-60, default 10) for ``trim_whitespace``.
-        wrap_type: Wrap mode for ``set_layout`` (``"inline"``, ``"square"``, ``"tight"``, ``"through"``,
-            ``"top_bottom"``, ``"behind"``, ``"in_front"``).
-        alignment: Horizontal alignment for ``set_layout`` (``"left"``, ``"center"``, ``"right"``).
-        left_cm: Floating horizontal offset in centimeters (``set_layout``).
-        top_cm: Floating vertical offset in centimeters (``set_layout``).
-        relative_to: Floating anchor basis (``"margin"``, ``"page"``, ``"column"``, ``"paragraph"``).
-        z_order: Stacking command (``"bring_to_front"``, ``"send_to_back"``, ``"bring_forward"``, ``"send_backward"``).
-        image_path: Local path to replacement image file (required for ``replace``).
-        keep_size: Preserve previous width/height on ``replace`` when ``width_cm`` is omitted (default True).
-        reset_size: Restore 100% original scale on ``reset`` (default False).
-        title: Image title metadata for ``set_alt_text``.
-        alt_text: Image alternative text metadata for ``set_alt_text``.
+    Supported actions:
+        - ``"list"``: Return per-image metadata (dimensions, original size, crop, rotation,
+          wrap type, title/alt text, approximate DPI, ``exceeds_content_width``).
+        - ``"resize"``: Resize by ``width_cm`` and/or ``height_cm`` with optional aspect lock.
+        - ``"delete"``: Delete the target image.
+        - ``"crop"``: Non-destructive cropping via ``PictureFormat.Crop*`` (points relative to the
+          uncropped original size) from ``crop_*_cm``, ``crop_percent`` (0-90 per side), or
+          Pillow-based ``trim_whitespace=True``.
+        - ``"set_layout"``: Configure ``wrap_type``, ``alignment``, floating ``left_cm``/``top_cm``,
+          ``relative_to``, and ``z_order`` with automatic inline <-> floating conversion.
+        - ``"replace"``: Replace image source from ``image_path`` while preserving dimensions,
+          layout, and ``Title``/``AlternativeText``.
+        - ``"reset"``: Reset crop to 0, brightness/contrast to 0.5, color type to automatic, and
+          optionally reset scale to 100% (``reset_size=True``).
+        - ``"set_alt_text"``: Set ``Title`` and/or ``AlternativeText``.
+        - ``"rotate"`` / ``"flip"``: Rotate clockwise by ``angle_deg`` (``rotation_mode="relative"``
+          or ``"absolute"``) or flip ``"horizontal"`` / ``"vertical"``. Floating shapes use Word COM;
+          inline images with ``keep_inline=True`` transform the exact image selected via ``r:embed``
+          in Pillow so layout stays inline (or convert via ``ConvertToShape`` when ``keep_inline=False``).
+        - ``"adjust"``: Adjust ``brightness`` (0.0-1.0), ``contrast`` (0.0-1.0), ``color_mode``
+          (``"automatic"``, ``"grayscale"``, ``"black_and_white"``, ``"washout"``), and
+          ``transparent_color`` (``"#RRGGBB"`` or ``"none"``).
+        - ``"style"``: Configure border (``border_color``, ``border_width_pt``, ``border_dash``),
+          ``shadow`` (with optional ``shadow_blur_pt``, ``shadow_transparency``), glow
+          (``glow_radius_pt``, ``glow_color``), and ``soft_edge_pt``. Unsupported COM effects on a
+          given object/version emit ``warnings`` without aborting other effects.
+        - ``"extract"``: Export the exact target image selected via ``r:embed`` to ``output_path``,
+          optionally baking active Word crop (``apply_crop=True``).
+        - ``"compress"``: Downscale (never upscale) image pixels to ``max_dpi`` at the displayed
+          document size, optionally baking crop (``bake_crop=True``), preserving PNG alpha unless
+          ``force_jpeg=True``, and skipping replacement when output is not smaller
+          (``skip_if_smaller=True``).
+
+    Batch modes:
+        - ``operations``: List of dicts, each specifying ``action`` plus target ``image_index``
+          and action parameters, executed in one ``undo_record`` with optional screen-update suppression.
+        - ``apply_to_all=True``: Apply the top-level ``action`` and parameters to every image in the
+          document (descending order for ``delete`` and inline <-> floating conversions).
 
     Returns:
-        JSON payload with image metadata or mutation confirmation (including ``new_image_index``
-        when layout conversion or replacement shifts unified indices).
+        JSON payload with metadata or mutation results (including ``new_image_index`` when layout
+        conversion/replacement changes unified indices, and per-item results in batch mode).
     """
     if _MAC_AVAILABLE:
         return json.dumps({"error": "word_live_manage_images is not yet implemented on macOS"})
     if sys.platform != "win32":
         return json.dumps({"error": "Live editing is only available on Windows"})
 
-    valid_actions = ("list", "resize", "delete", "crop", "set_layout", "replace", "reset", "set_alt_text")
-    act = (action or "list").lower()
-    if act not in valid_actions:
-        return json.dumps({"error": f"Invalid action '{action}'. Use: {', '.join(valid_actions)}"})
-    if act == "resize" and width_cm is None and height_cm is None:
-        return json.dumps({"error": "Provide width_cm and/or height_cm for action='resize'"})
-    if act == "set_alt_text" and title is None and alt_text is None:
-        return json.dumps({"error": "Provide title and/or alt_text for action='set_alt_text'"})
-    if act == "replace":
-        if not image_path or not isinstance(image_path, str):
-            return json.dumps({"error": "image_path is required for action='replace'"})
-        if not os.path.isfile(image_path):
-            return json.dumps({"error": f"Replacement image file not found: {image_path}"})
-    if act == "crop" and trim_whitespace and not (0 <= int(whitespace_tolerance) <= 60):
-        return json.dumps({"error": "whitespace_tolerance must be between 0 and 60"})
-
+    valid_actions = (
+        "list", "resize", "delete", "crop", "set_layout", "replace", "reset", "set_alt_text",
+        "rotate", "flip", "adjust", "style", "extract", "compress",
+    )
     wrap_to_wd = {
-        "inline": -1,
-        "square": 0,
-        "tight": 1,
-        "through": 2,
-        "in_front": 3,
-        "top_bottom": 4,
-        "behind": 5,
+        "inline": -1, "square": 0, "tight": 1, "through": 2,
+        "in_front": 3, "top_bottom": 4, "behind": 5,
     }
     wd_to_wrap = {0: "square", 1: "tight", 2: "through", 3: "in_front", 4: "top_bottom", 5: "behind"}
     rel_to_wd = {"margin": 0, "page": 1, "column": 2, "paragraph": 2}
     z_to_cmd = {"bring_to_front": 0, "send_to_back": 1, "bring_forward": 2, "send_backward": 3}
     align_to_wd = {"left": 0, "center": 1, "right": 2}
-
-    if wrap_type is not None and wrap_type.lower() not in wrap_to_wd:
-        return json.dumps({"error": f"Invalid wrap_type '{wrap_type}'. Use: {', '.join(wrap_to_wd)}"})
-    if alignment is not None and alignment.lower() not in align_to_wd:
-        return json.dumps({"error": f"Invalid alignment '{alignment}'. Use: left, center, right"})
-    if relative_to is not None and relative_to.lower() not in rel_to_wd:
-        return json.dumps({"error": f"Invalid relative_to '{relative_to}'. Use: {', '.join(rel_to_wd)}"})
-    if z_order is not None and z_order.lower() not in z_to_cmd:
-        return json.dumps({"error": f"Invalid z_order '{z_order}'. Use: {', '.join(z_to_cmd)}"})
+    color_mode_to_wd = {"automatic": 1, "grayscale": 2, "black_and_white": 3, "washout": 4}
+    wd_to_color_mode = {v: k for k, v in color_mode_to_wd.items()}
+    dash_to_wd = {"solid": 1, "dot": 2, "dash": 4, "dash_dot": 5, "long_dash": 7}
+    fmt_to_ext = {"PNG": ".png", "JPEG": ".jpg", "GIF": ".gif", "BMP": ".bmp", "TIFF": ".tiff", "WEBP": ".webp"}
+    ctype_to_ext = {
+        "image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg",
+        "image/gif": ".gif", "image/bmp": ".bmp", "image/tiff": ".tiff", "image/webp": ".webp",
+    }
 
     def _safe_float(val, default: float = 0.0) -> float:
         return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else default
@@ -5088,16 +5118,81 @@ async def word_live_manage_images(
                 items.append(("floating", shp))
         return items
 
-    def _find_index(doc_obj, target_obj, fallback_idx: int) -> int:
+    def _ordinal_in_kind(images_list, image_idx_1based: int, kind: str) -> int:
+        return sum(1 for k, _ in images_list[:image_idx_1based] if k == kind)
+
+    def _find_index(doc_obj, target_obj, fallback_idx: int, kind: Optional[str] = None) -> int:
         cur_images = _collect_images(doc_obj)
-        for i, (_, candidate) in enumerate(cur_images, 1):
-            if candidate is target_obj:
+        # Pass 1: exact Python identity
+        for i, (ck, candidate) in enumerate(cur_images, 1):
+            if (kind is None or ck == kind) and candidate is target_obj:
                 return i
-        target_name = _safe_str(getattr(target_obj, "Name", None))
-        if target_name:
-            for i, (_, candidate) in enumerate(cur_images, 1):
-                if _safe_str(getattr(candidate, "Name", None)) == target_name:
-                    return i
+
+        # Pass 2: COM-proxy-safe matching (pywin32 wraps each enumerated item in a fresh CDispatch)
+        if kind == "inline":
+            try:
+                t_rng = target_obj.Range
+                t_start = getattr(t_rng, "Start", None)
+                t_end = getattr(t_rng, "End", None)
+            except Exception:
+                t_start = t_end = None
+            if (
+                isinstance(t_start, int) and not isinstance(t_start, bool)
+                and isinstance(t_end, int) and not isinstance(t_end, bool)
+            ):
+                for i, (ck, candidate) in enumerate(cur_images, 1):
+                    if ck != "inline":
+                        continue
+                    try:
+                        c_rng = candidate.Range
+                        if getattr(c_rng, "Start", None) == t_start and getattr(c_rng, "End", None) == t_end:
+                            return i
+                    except Exception:
+                        continue
+        elif kind == "floating":
+            t_id = getattr(target_obj, "ID", None)
+            if isinstance(t_id, int) and not isinstance(t_id, bool):
+                for i, (ck, candidate) in enumerate(cur_images, 1):
+                    if ck == "floating" and getattr(candidate, "ID", None) == t_id:
+                        return i
+            target_name = _safe_str(getattr(target_obj, "Name", None))
+            if target_name:
+                for i, (ck, candidate) in enumerate(cur_images, 1):
+                    if ck == "floating" and _safe_str(getattr(candidate, "Name", None)) == target_name:
+                        return i
+            try:
+                t_anc = getattr(getattr(target_obj, "Anchor", None), "Start", None)
+                t_left = getattr(target_obj, "Left", None)
+                t_top = getattr(target_obj, "Top", None)
+            except Exception:
+                t_anc = t_left = t_top = None
+            if (
+                isinstance(t_anc, int) and not isinstance(t_anc, bool)
+                and isinstance(t_left, (int, float)) and not isinstance(t_left, bool)
+                and isinstance(t_top, (int, float)) and not isinstance(t_top, bool)
+            ):
+                for i, (ck, candidate) in enumerate(cur_images, 1):
+                    if ck != "floating":
+                        continue
+                    try:
+                        c_anc = getattr(getattr(candidate, "Anchor", None), "Start", None)
+                        c_left = getattr(candidate, "Left", None)
+                        c_top = getattr(candidate, "Top", None)
+                        if (
+                            c_anc == t_anc
+                            and isinstance(c_left, (int, float)) and round(c_left, 1) == round(t_left, 1)
+                            and isinstance(c_top, (int, float)) and round(c_top, 1) == round(t_top, 1)
+                        ):
+                            return i
+                    except Exception:
+                        continue
+        else:
+            target_name = _safe_str(getattr(target_obj, "Name", None))
+            if target_name:
+                for i, (_, candidate) in enumerate(cur_images, 1):
+                    if _safe_str(getattr(candidate, "Name", None)) == target_name:
+                        return i
+
         return min(max(1, fallback_idx), max(1, len(cur_images)))
 
     def _get_crops_pt(obj) -> Dict[str, float]:
@@ -5141,18 +5236,31 @@ async def word_live_manage_images(
         cw = pw - ml - mr
         return cw if cw > 0 else None
 
-    def _extract_image_bytes(obj, kind: str) -> Optional[bytes]:
+    def _extract_image_entry(doc_obj, images_list, obj, kind: str, img_idx_1based: int) -> Optional[Dict[str, Any]]:
         try:
-            from word_document_server.core.word_xml import extract_binary_images
+            from word_document_server.core.word_xml import (
+                extract_target_image, get_doc_word_open_xml,
+            )
 
-            rng = obj.Range if kind == "inline" else obj.Anchor
-            xml_str = getattr(rng, "WordOpenXML", None)
-            if not isinstance(xml_str, str):
-                return None
-            blobs = extract_binary_images(xml_str)
-            return blobs[0] if blobs else None
+            ord_kind = max(1, _ordinal_in_kind(images_list, img_idx_1based, kind))
+            shape_name = _safe_str(getattr(obj, "Name", None))
+            is_inl = (kind == "inline")
+            rng = obj.Range if is_inl else obj.Anchor
+            rng_xml = getattr(rng, "WordOpenXML", None)
+            if isinstance(rng_xml, str) and "<" in rng_xml:
+                hit = extract_target_image(
+                    rng_xml, is_inline=is_inl, ordinal_in_kind=ord_kind, shape_name=shape_name,
+                )
+                if hit is not None:
+                    return hit
+            doc_xml = get_doc_word_open_xml(doc_obj)
+            if doc_xml:
+                return extract_target_image(
+                    doc_xml, is_inline=is_inl, ordinal_in_kind=ord_kind, shape_name=shape_name,
+                )
         except Exception:
             return None
+        return None
 
     def _get_wrap_name(obj, kind: str) -> str:
         if kind == "inline":
@@ -5163,14 +5271,96 @@ async def word_live_manage_images(
         except Exception:
             return "floating"
 
-    try:
-        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+    def _replace_image_object(
+        doc_obj,
+        kind: str,
+        obj,
+        abs_path: str,
+        *,
+        target_w_pt: Optional[float] = None,
+        target_h_pt: Optional[float] = None,
+        lock_ar: bool = True,
+        reset_crop: bool = False,
+    ):
+        old_title = _safe_str(getattr(obj, "Title", None))
+        old_alt = _safe_str(getattr(obj, "AlternativeText", None))
+        old_wrap = getattr(obj.WrapFormat, "Type", None) if kind == "floating" else None
+        old_left = _safe_float(getattr(obj, "Left", 0.0)) if kind == "floating" else 0.0
+        old_top = _safe_float(getattr(obj, "Top", 0.0)) if kind == "floating" else 0.0
+        old_align = None
+        if kind == "inline":
+            try:
+                al = getattr(obj.Range.ParagraphFormat, "Alignment", None)
+                if isinstance(al, int) and not isinstance(al, bool):
+                    old_align = al
+            except Exception:
+                pass
 
-        app = get_word_app()
-        doc = find_document(app, filename)
-        images = _collect_images(doc)
+        if kind == "inline":
+            ins_rng = obj.Range.Duplicate
+            obj.Delete()
+            new_obj = ins_rng.InlineShapes.AddPicture(
+                FileName=abs_path, LinkToFile=False, SaveWithDocument=True,
+            )
+            new_obj.LockAspectRatio = -1 if lock_ar else 0
+            if target_w_pt is not None and target_w_pt > 0:
+                new_obj.Width = target_w_pt
+            if target_h_pt is not None and target_h_pt > 0 and (not lock_ar or target_w_pt is None):
+                new_obj.Height = target_h_pt
+            if old_align is not None:
+                try:
+                    new_obj.Range.ParagraphFormat.Alignment = old_align
+                except Exception:
+                    pass
+        else:
+            anchor_rng = obj.Anchor.Duplicate
+            obj.Delete()
+            tw = target_w_pt if (target_w_pt is not None and target_w_pt > 0) else -1
+            th = target_h_pt if (target_h_pt is not None and target_h_pt > 0) else -1
+            new_obj = doc_obj.Shapes.AddPicture(
+                FileName=abs_path, LinkToFile=False, SaveWithDocument=True,
+                Left=old_left, Top=old_top, Width=tw, Height=th, Anchor=anchor_rng,
+            )
+            if isinstance(old_wrap, int):
+                new_obj.WrapFormat.Type = old_wrap
+            new_obj.LockAspectRatio = -1 if lock_ar else 0
 
-        if act == "list":
+        if reset_crop:
+            try:
+                pf = new_obj.PictureFormat
+                pf.CropLeft = 0.0
+                pf.CropRight = 0.0
+                pf.CropTop = 0.0
+                pf.CropBottom = 0.0
+            except Exception:
+                pass
+        if old_title:
+            new_obj.Title = old_title
+        if old_alt:
+            new_obj.AlternativeText = old_alt
+        return new_obj
+
+    def _compute_crop_bbox_px(px_w: int, px_h: int, crops_pt: Dict[str, float], orig_w_pt: float, orig_h_pt: float):
+        if orig_w_pt <= 0 or orig_h_pt <= 0:
+            return None
+        l_px = max(0, min(px_w - 1, round((crops_pt["left"] / orig_w_pt) * px_w)))
+        t_px = max(0, min(px_h - 1, round((crops_pt["top"] / orig_h_pt) * px_h)))
+        r_px = max(l_px + 1, min(px_w, px_w - round((crops_pt["right"] / orig_w_pt) * px_w)))
+        b_px = max(t_px + 1, min(px_h, px_h - round((crops_pt["bottom"] / orig_h_pt) * px_h)))
+        return (l_px, t_px, r_px, b_px)
+
+    def _run_single(doc_obj, p: Dict[str, Any]) -> Dict[str, Any]:
+        s_act = str(p.get("action") or "list").lower()
+        if s_act not in valid_actions:
+            return {"error": f"Invalid action '{p.get('action')}'. Use: {', '.join(valid_actions)}"}
+
+        images = _collect_images(doc_obj)
+        s_idx = int(p.get("image_index", 1))
+        s_width_cm = p.get("width_cm")
+        s_height_cm = p.get("height_cm")
+        s_lock_ar = bool(p.get("lock_aspect_ratio", True))
+
+        if s_act == "list":
             items = []
             for idx, (kind, obj) in enumerate(images, 1):
                 para = None
@@ -5190,15 +5380,15 @@ async def word_live_manage_images(
                 crops_pt = _get_crops_pt(obj)
                 crops_cm = {k: round(v / _PT_PER_CM, 2) for k, v in crops_pt.items()}
                 orig_w_pt, orig_h_pt = _get_original_size_pt(obj, kind)
-                cw_pt = _get_content_width_pt(doc, obj, kind)
+                cw_pt = _get_content_width_pt(doc_obj, obj, kind)
                 dpi_approx = None
-                blob = _extract_image_bytes(obj, kind)
-                if blob and w_pt > 0:
+                entry = _extract_image_entry(doc_obj, images, obj, kind, idx)
+                if entry and entry.get("bytes") and w_pt > 0:
                     try:
                         import io
                         from PIL import Image
 
-                        with Image.open(io.BytesIO(blob)) as im:
+                        with Image.open(io.BytesIO(entry["bytes"])) as im:
                             px_w, _px_h = im.size
                         if px_w > 0:
                             dpi_approx = round(px_w / (w_pt / 72.0), 1)
@@ -5226,64 +5416,63 @@ async def word_live_manage_images(
                     "surrounding_text": surrounding,
                     "has_caption": has_caption,
                 })
-            return json.dumps({
-                "success": True,
-                "document": doc.Name,
-                "images": items,
-                "count": len(items),
-            }, ensure_ascii=False)
+            return {"success": True, "document": doc_obj.Name, "images": items, "count": len(items)}
 
-        if image_index < 1 or image_index > len(images):
-            return json.dumps({"error": f"image_index {image_index} out of range (1-{len(images)})"})
+        if s_idx < 1 or s_idx > len(images):
+            return {"error": f"image_index {s_idx} out of range (1-{len(images)})"}
 
-        kind, obj = images[image_index - 1]
-        if act == "resize":
-            with undo_record(app, f"MCP: Resize Image {image_index}", doc):
-                obj.LockAspectRatio = -1 if lock_aspect_ratio else 0
-                if width_cm is not None:
-                    obj.Width = float(width_cm) * _PT_PER_CM
-                if height_cm is not None:
-                    obj.Height = float(height_cm) * _PT_PER_CM
+        kind, obj = images[s_idx - 1]
+
+        if s_act == "resize":
+            if s_width_cm is None and s_height_cm is None:
+                return {"error": "Provide width_cm and/or height_cm for action='resize'"}
+            obj.LockAspectRatio = -1 if s_lock_ar else 0
+            if s_width_cm is not None:
+                obj.Width = float(s_width_cm) * _PT_PER_CM
+            if s_height_cm is not None:
+                obj.Height = float(s_height_cm) * _PT_PER_CM
             w_pt = _safe_float(getattr(obj, "Width", 0.0))
             h_pt = _safe_float(getattr(obj, "Height", 0.0))
-            return json.dumps({
-                "success": True,
-                "document": doc.Name,
-                "action": "resize",
-                "image_index": image_index,
-                "kind": kind,
-                "width_pt": round(w_pt, 2),
-                "height_pt": round(h_pt, 2),
-                "width_cm": round(w_pt / _PT_PER_CM, 2),
-                "height_cm": round(h_pt / _PT_PER_CM, 2),
-            }, ensure_ascii=False)
+            return {
+                "success": True, "document": doc_obj.Name, "action": "resize",
+                "image_index": s_idx, "kind": kind,
+                "width_pt": round(w_pt, 2), "height_pt": round(h_pt, 2),
+                "width_cm": round(w_pt / _PT_PER_CM, 2), "height_cm": round(h_pt / _PT_PER_CM, 2),
+            }
 
-        if act == "crop":
+        if s_act == "crop":
+            s_trim = bool(p.get("trim_whitespace", False))
+            s_tol = int(p.get("whitespace_tolerance", 10))
+            s_cpct = p.get("crop_percent")
+            s_cl, s_cr = p.get("crop_left_cm"), p.get("crop_right_cm")
+            s_ct, s_cb = p.get("crop_top_cm"), p.get("crop_bottom_cm")
+            if s_trim and not (0 <= s_tol <= 60):
+                return {"error": "whitespace_tolerance must be between 0 and 60"}
+
             orig_w_pt, orig_h_pt = _get_original_size_pt(obj, kind)
             if orig_w_pt <= 0 or orig_h_pt <= 0:
-                return json.dumps({"error": "Could not determine original image dimensions for cropping."})
-            warnings: List[str] = []
+                return {"error": "Could not determine original image dimensions for cropping."}
+            warnings_local: List[str] = []
             crop_l = crop_r = crop_t = crop_b = None
 
-            if trim_whitespace:
-                blob = _extract_image_bytes(obj, kind)
-                if not blob:
-                    return json.dumps({"error": "Could not extract image bytes from WordOpenXML for trim_whitespace."})
+            if s_trim:
+                entry = _extract_image_entry(doc_obj, images, obj, kind, s_idx)
+                if not entry or not entry.get("bytes"):
+                    return {"error": "Could not extract image bytes from WordOpenXML for trim_whitespace."}
                 import io
                 from PIL import Image, ImageChops
 
-                tol = int(whitespace_tolerance)
-                with Image.open(io.BytesIO(blob)) as im:
+                with Image.open(io.BytesIO(entry["bytes"])) as im:
                     rgb = im.convert("RGB")
                     px_w, px_h = rgb.size
                     bg = Image.new("RGB", (px_w, px_h), (255, 255, 255))
                     diff = ImageChops.difference(rgb, bg)
                     r_ch, g_ch, b_ch = diff.split()
                     max_diff = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
-                    mask = max_diff.point(lambda p: 255 if p > tol else 0)
+                    mask = max_diff.point(lambda px: 255 if px > s_tol else 0)
                     bbox = mask.getbbox()
                 if bbox is None:
-                    warnings.append("Image appears uniformly white within tolerance; no whitespace trim applied.")
+                    warnings_local.append("Image appears uniformly white within tolerance; no whitespace trim applied.")
                     crop_l = crop_r = crop_t = crop_b = 0.0
                 else:
                     bx0, by0, bx1, by1 = bbox
@@ -5291,24 +5480,24 @@ async def word_live_manage_images(
                     crop_r = ((px_w - bx1) / px_w) * orig_w_pt
                     crop_t = (by0 / px_h) * orig_h_pt
                     crop_b = ((px_h - by1) / px_h) * orig_h_pt
-            elif crop_percent is not None:
-                if not isinstance(crop_percent, dict):
-                    return json.dumps({"error": "crop_percent must be a dict with keys left, right, top, bottom"})
+            elif s_cpct is not None:
+                if not isinstance(s_cpct, dict):
+                    return {"error": "crop_percent must be a dict with keys left, right, top, bottom"}
                 for side in ("left", "right", "top", "bottom"):
-                    pv = crop_percent.get(side)
+                    pv = s_cpct.get(side)
                     if pv is not None and (not isinstance(pv, (int, float)) or isinstance(pv, bool) or pv < 0 or pv > 90):
-                        return json.dumps({"error": f"crop_percent['{side}'] must be between 0 and 90"})
-                crop_l = (float(crop_percent["left"]) / 100.0) * orig_w_pt if "left" in crop_percent and crop_percent["left"] is not None else None
-                crop_r = (float(crop_percent["right"]) / 100.0) * orig_w_pt if "right" in crop_percent and crop_percent["right"] is not None else None
-                crop_t = (float(crop_percent["top"]) / 100.0) * orig_h_pt if "top" in crop_percent and crop_percent["top"] is not None else None
-                crop_b = (float(crop_percent["bottom"]) / 100.0) * orig_h_pt if "bottom" in crop_percent and crop_percent["bottom"] is not None else None
+                        return {"error": f"crop_percent['{side}'] must be between 0 and 90"}
+                crop_l = (float(s_cpct["left"]) / 100.0) * orig_w_pt if s_cpct.get("left") is not None else None
+                crop_r = (float(s_cpct["right"]) / 100.0) * orig_w_pt if s_cpct.get("right") is not None else None
+                crop_t = (float(s_cpct["top"]) / 100.0) * orig_h_pt if s_cpct.get("top") is not None else None
+                crop_b = (float(s_cpct["bottom"]) / 100.0) * orig_h_pt if s_cpct.get("bottom") is not None else None
             else:
-                if all(v is None for v in (crop_left_cm, crop_right_cm, crop_top_cm, crop_bottom_cm)):
-                    return json.dumps({"error": "Provide crop_*_cm, crop_percent, or trim_whitespace=True for action='crop'"})
-                crop_l = float(crop_left_cm) * _PT_PER_CM if crop_left_cm is not None else None
-                crop_r = float(crop_right_cm) * _PT_PER_CM if crop_right_cm is not None else None
-                crop_t = float(crop_top_cm) * _PT_PER_CM if crop_top_cm is not None else None
-                crop_b = float(crop_bottom_cm) * _PT_PER_CM if crop_bottom_cm is not None else None
+                if all(v is None for v in (s_cl, s_cr, s_ct, s_cb)):
+                    return {"error": "Provide crop_*_cm, crop_percent, or trim_whitespace=True for action='crop'"}
+                crop_l = float(s_cl) * _PT_PER_CM if s_cl is not None else None
+                crop_r = float(s_cr) * _PT_PER_CM if s_cr is not None else None
+                crop_t = float(s_ct) * _PT_PER_CM if s_ct is not None else None
+                crop_b = float(s_cb) * _PT_PER_CM if s_cb is not None else None
 
             existing = _get_crops_pt(obj)
             eff_l = existing["left"] if crop_l is None else crop_l
@@ -5316,37 +5505,26 @@ async def word_live_manage_images(
             eff_t = existing["top"] if crop_t is None else crop_t
             eff_b = existing["bottom"] if crop_b is None else crop_b
             if eff_l < 0 or eff_r < 0 or eff_t < 0 or eff_b < 0:
-                return json.dumps({"error": "Crop values must be non-negative."})
+                return {"error": "Crop values must be non-negative."}
             if (eff_l + eff_r) >= orig_w_pt:
-                return json.dumps({
-                    "error": f"Combined horizontal crop ({eff_l + eff_r:.2f} pt) must be less than original width ({orig_w_pt:.2f} pt)."
-                })
+                return {"error": f"Combined horizontal crop ({eff_l + eff_r:.2f} pt) must be less than original width ({orig_w_pt:.2f} pt)."}
             if (eff_t + eff_b) >= orig_h_pt:
-                return json.dumps({
-                    "error": f"Combined vertical crop ({eff_t + eff_b:.2f} pt) must be less than original height ({orig_h_pt:.2f} pt)."
-                })
+                return {"error": f"Combined vertical crop ({eff_t + eff_b:.2f} pt) must be less than original height ({orig_h_pt:.2f} pt)."}
 
-            with undo_record(app, f"MCP: Crop Image {image_index}", doc):
-                pf = obj.PictureFormat
-                if crop_l is not None:
-                    pf.CropLeft = round(eff_l, 2)
-                if crop_r is not None:
-                    pf.CropRight = round(eff_r, 2)
-                if crop_t is not None:
-                    pf.CropTop = round(eff_t, 2)
-                if crop_b is not None:
-                    pf.CropBottom = round(eff_b, 2)
+            pf = obj.PictureFormat
+            if crop_l is not None:
+                pf.CropLeft = round(eff_l, 2)
+            if crop_r is not None:
+                pf.CropRight = round(eff_r, 2)
+            if crop_t is not None:
+                pf.CropTop = round(eff_t, 2)
+            if crop_b is not None:
+                pf.CropBottom = round(eff_b, 2)
 
-            res = {
-                "success": True,
-                "document": doc.Name,
-                "action": "crop",
-                "image_index": image_index,
-                "kind": kind,
-                "crop_pt": {
-                    "left": round(eff_l, 2), "right": round(eff_r, 2),
-                    "top": round(eff_t, 2), "bottom": round(eff_b, 2),
-                },
+            res_crop = {
+                "success": True, "document": doc_obj.Name, "action": "crop",
+                "image_index": s_idx, "kind": kind,
+                "crop_pt": {"left": round(eff_l, 2), "right": round(eff_r, 2), "top": round(eff_t, 2), "bottom": round(eff_b, 2)},
                 "crop_cm": {
                     "left": round(eff_l / _PT_PER_CM, 2), "right": round(eff_r / _PT_PER_CM, 2),
                     "top": round(eff_t / _PT_PER_CM, 2), "bottom": round(eff_b / _PT_PER_CM, 2),
@@ -5354,179 +5532,606 @@ async def word_live_manage_images(
                 "original_width_cm": round(orig_w_pt / _PT_PER_CM, 2),
                 "original_height_cm": round(orig_h_pt / _PT_PER_CM, 2),
             }
-            if warnings:
-                res["warnings"] = warnings
-            return json.dumps(res, ensure_ascii=False)
+            if warnings_local:
+                res_crop["warnings"] = warnings_local
+            return res_crop
 
-        if act == "set_layout":
-            wt_low = wrap_type.lower() if wrap_type is not None else None
-            al_low = alignment.lower() if alignment is not None else None
-            rel_low = relative_to.lower() if relative_to is not None else None
-            z_low = z_order.lower() if z_order is not None else None
+        if s_act == "set_layout":
+            s_wt = p.get("wrap_type")
+            s_al = p.get("alignment")
+            s_rel = p.get("relative_to")
+            s_zo = p.get("z_order")
+            s_lcm, s_tcm = p.get("left_cm"), p.get("top_cm")
+            if s_wt is not None and s_wt.lower() not in wrap_to_wd:
+                return {"error": f"Invalid wrap_type '{s_wt}'. Use: {', '.join(wrap_to_wd)}"}
+            if s_al is not None and s_al.lower() not in align_to_wd:
+                return {"error": f"Invalid alignment '{s_al}'. Use: left, center, right"}
+            if s_rel is not None and s_rel.lower() not in rel_to_wd:
+                return {"error": f"Invalid relative_to '{s_rel}'. Use: {', '.join(rel_to_wd)}"}
+            if s_zo is not None and s_zo.lower() not in z_to_cmd:
+                return {"error": f"Invalid z_order '{s_zo}'. Use: {', '.join(z_to_cmd)}"}
+
+            wt_low = s_wt.lower() if s_wt is not None else None
+            al_low = s_al.lower() if s_al is not None else None
+            rel_low = s_rel.lower() if s_rel is not None else None
+            z_low = s_zo.lower() if s_zo is not None else None
             wants_floating = (
                 (wt_low is not None and wt_low != "inline")
-                or z_low is not None
-                or left_cm is not None
-                or top_cm is not None
+                or z_low is not None or s_lcm is not None or s_tcm is not None
             )
             converted = False
-            with undo_record(app, f"MCP: Set Image Layout {image_index}", doc):
-                if kind == "inline" and wants_floating:
-                    obj = obj.ConvertToShape()
-                    kind = "floating"
-                    converted = True
-                elif kind == "floating" and wt_low == "inline":
-                    obj = obj.ConvertToInlineShape()
-                    kind = "inline"
-                    converted = True
+            if kind == "inline" and wants_floating:
+                obj = obj.ConvertToShape()
+                kind = "floating"
+                converted = True
+            elif kind == "floating" and wt_low == "inline":
+                obj = obj.ConvertToInlineShape()
+                kind = "inline"
+                converted = True
 
-                if kind == "inline":
-                    if al_low is not None:
-                        obj.Range.ParagraphFormat.Alignment = align_to_wd[al_low]
-                else:
-                    if wt_low is not None and wt_low != "inline":
-                        obj.WrapFormat.Type = wrap_to_wd[wt_low]
-                    if rel_low is not None:
-                        obj.RelativeHorizontalPosition = rel_to_wd[rel_low]
-                        obj.RelativeVerticalPosition = rel_to_wd[rel_low]
-                    if left_cm is not None:
-                        obj.Left = float(left_cm) * _PT_PER_CM
-                    if top_cm is not None:
-                        obj.Top = float(top_cm) * _PT_PER_CM
-                    if al_low is not None:
-                        # Word Shape alignment constants: wdShapeLeft=-999998, Center=-999995, Right=-999996
-                        shape_align_map = {"left": -999998, "center": -999995, "right": -999996}
-                        obj.Left = shape_align_map[al_low]
-                    if z_low is not None:
-                        obj.ZOrder(z_to_cmd[z_low])
+            if kind == "inline":
+                if al_low is not None:
+                    obj.Range.ParagraphFormat.Alignment = align_to_wd[al_low]
+            else:
+                if wt_low is not None and wt_low != "inline":
+                    obj.WrapFormat.Type = wrap_to_wd[wt_low]
+                if rel_low is not None:
+                    obj.RelativeHorizontalPosition = rel_to_wd[rel_low]
+                    obj.RelativeVerticalPosition = rel_to_wd[rel_low]
+                if s_lcm is not None:
+                    obj.Left = float(s_lcm) * _PT_PER_CM
+                if s_tcm is not None:
+                    obj.Top = float(s_tcm) * _PT_PER_CM
+                if al_low is not None:
+                    shape_align_map = {"left": -999998, "center": -999995, "right": -999996}
+                    obj.Left = shape_align_map[al_low]
+                if z_low is not None:
+                    obj.ZOrder(z_to_cmd[z_low])
 
-            new_idx = _find_index(doc, obj, image_index)
-            return json.dumps({
-                "success": True,
-                "document": doc.Name,
-                "action": "set_layout",
-                "image_index": image_index,
-                "new_image_index": new_idx,
-                "converted": converted,
-                "is_inline": (kind == "inline"),
-                "kind": kind,
+            new_idx = _find_index(doc_obj, obj, s_idx, kind=kind)
+            return {
+                "success": True, "document": doc_obj.Name, "action": "set_layout",
+                "image_index": s_idx, "new_image_index": new_idx,
+                "converted": converted, "is_inline": (kind == "inline"), "kind": kind,
                 "wrap_type": _get_wrap_name(obj, kind) if wt_low is None else wt_low,
-            }, ensure_ascii=False)
+            }
 
-        if act == "replace":
-            abs_path = os.path.abspath(image_path)
+        if s_act == "replace":
+            s_path = p.get("image_path")
+            s_keep_size = bool(p.get("keep_size", True))
+            if not s_path or not isinstance(s_path, str):
+                return {"error": "image_path is required for action='replace'"}
+            if not os.path.isfile(s_path):
+                return {"error": f"Replacement image file not found: {s_path}"}
             old_w_pt = _safe_float(getattr(obj, "Width", 0.0))
             old_h_pt = _safe_float(getattr(obj, "Height", 0.0))
-            old_title = _safe_str(getattr(obj, "Title", None))
-            old_alt = _safe_str(getattr(obj, "AlternativeText", None))
-            old_wrap = getattr(obj.WrapFormat, "Type", None) if kind == "floating" else None
-            old_left = _safe_float(getattr(obj, "Left", 0.0)) if kind == "floating" else 0.0
-            old_top = _safe_float(getattr(obj, "Top", 0.0)) if kind == "floating" else 0.0
-
-            with undo_record(app, f"MCP: Replace Image {image_index}", doc):
-                if kind == "inline":
-                    ins_rng = obj.Range.Duplicate
-                    obj.Delete()
-                    new_obj = ins_rng.InlineShapes.AddPicture(
-                        FileName=abs_path, LinkToFile=False, SaveWithDocument=True,
-                    )
-                else:
-                    anchor_rng = obj.Anchor.Duplicate
-                    obj.Delete()
-                    target_w = float(width_cm) * _PT_PER_CM if width_cm is not None else (old_w_pt if keep_size and old_w_pt > 0 else -1)
-                    target_h = -1 if width_cm is not None else (old_h_pt if keep_size and old_h_pt > 0 else -1)
-                    new_obj = doc.Shapes.AddPicture(
-                        FileName=abs_path, LinkToFile=False, SaveWithDocument=True,
-                        Left=old_left, Top=old_top, Width=target_w, Height=target_h, Anchor=anchor_rng,
-                    )
-                    if isinstance(old_wrap, int):
-                        new_obj.WrapFormat.Type = old_wrap
-
-                if width_cm is not None:
-                    new_obj.LockAspectRatio = -1 if lock_aspect_ratio else 0
-                    new_obj.Width = float(width_cm) * _PT_PER_CM
-                elif kind == "inline" and keep_size:
-                    new_obj.LockAspectRatio = -1 if lock_aspect_ratio else 0
-                    if old_w_pt > 0:
-                        new_obj.Width = old_w_pt
-                    if not lock_aspect_ratio and old_h_pt > 0:
-                        new_obj.Height = old_h_pt
-                if old_title:
-                    new_obj.Title = old_title
-                if old_alt:
-                    new_obj.AlternativeText = old_alt
-
-            new_idx = _find_index(doc, new_obj, image_index)
+            tgt_w = float(s_width_cm) * _PT_PER_CM if s_width_cm is not None else (old_w_pt if s_keep_size and old_w_pt > 0 else None)
+            tgt_h = None if s_width_cm is not None else (old_h_pt if s_keep_size and not s_lock_ar and old_h_pt > 0 else (old_h_pt if kind == "floating" and s_keep_size and old_h_pt > 0 else None))
+            new_obj = _replace_image_object(
+                doc_obj, kind, obj, os.path.abspath(s_path),
+                target_w_pt=tgt_w, target_h_pt=tgt_h, lock_ar=s_lock_ar,
+            )
+            new_idx = _find_index(doc_obj, new_obj, s_idx, kind=kind)
             nw_pt = _safe_float(getattr(new_obj, "Width", 0.0))
             nh_pt = _safe_float(getattr(new_obj, "Height", 0.0))
-            return json.dumps({
-                "success": True,
-                "document": doc.Name,
-                "action": "replace",
-                "image_index": image_index,
-                "new_image_index": new_idx,
-                "is_inline": (kind == "inline"),
-                "kind": kind,
-                "width_cm": round(nw_pt / _PT_PER_CM, 2),
-                "height_cm": round(nh_pt / _PT_PER_CM, 2),
-            }, ensure_ascii=False)
+            return {
+                "success": True, "document": doc_obj.Name, "action": "replace",
+                "image_index": s_idx, "new_image_index": new_idx,
+                "is_inline": (kind == "inline"), "kind": kind,
+                "width_cm": round(nw_pt / _PT_PER_CM, 2), "height_cm": round(nh_pt / _PT_PER_CM, 2),
+            }
 
-        if act == "reset":
-            with undo_record(app, f"MCP: Reset Image {image_index}", doc):
-                pf = obj.PictureFormat
-                pf.CropLeft = 0.0
-                pf.CropRight = 0.0
-                pf.CropTop = 0.0
-                pf.CropBottom = 0.0
-                pf.Brightness = 0.5
-                pf.Contrast = 0.5
-                pf.ColorType = 1  # msoPictureAutomatic
-                if reset_size:
-                    if kind == "floating":
+        if s_act == "reset":
+            s_reset_size = bool(p.get("reset_size", False))
+            pf = obj.PictureFormat
+            pf.CropLeft = 0.0
+            pf.CropRight = 0.0
+            pf.CropTop = 0.0
+            pf.CropBottom = 0.0
+            pf.Brightness = 0.5
+            pf.Contrast = 0.5
+            pf.ColorType = 1  # msoPictureAutomatic
+            if s_reset_size:
+                if kind == "floating":
+                    obj.ScaleWidth(1.0, True)
+                    obj.ScaleHeight(1.0, True)
+                else:
+                    sw_attr = getattr(obj, "ScaleWidth", None)
+                    if callable(sw_attr):
                         obj.ScaleWidth(1.0, True)
                         obj.ScaleHeight(1.0, True)
                     else:
-                        sw_attr = getattr(obj, "ScaleWidth", None)
-                        if callable(sw_attr):
-                            obj.ScaleWidth(1.0, True)
-                            obj.ScaleHeight(1.0, True)
-                        else:
-                            obj.ScaleWidth = 100.0
-                            obj.ScaleHeight = 100.0
-            return json.dumps({
-                "success": True,
-                "document": doc.Name,
-                "action": "reset",
-                "image_index": image_index,
-                "kind": kind,
-                "reset_size": bool(reset_size),
-            }, ensure_ascii=False)
+                        obj.ScaleWidth = 100.0
+                        obj.ScaleHeight = 100.0
+            return {
+                "success": True, "document": doc_obj.Name, "action": "reset",
+                "image_index": s_idx, "kind": kind, "reset_size": s_reset_size,
+            }
 
-        if act == "set_alt_text":
-            with undo_record(app, f"MCP: Set Image Alt Text {image_index}", doc):
-                if title is not None:
-                    obj.Title = title
-                if alt_text is not None:
-                    obj.AlternativeText = alt_text
-            return json.dumps({
-                "success": True,
-                "document": doc.Name,
-                "action": "set_alt_text",
-                "image_index": image_index,
-                "kind": kind,
+        if s_act == "set_alt_text":
+            s_title, s_alt = p.get("title"), p.get("alt_text")
+            if s_title is None and s_alt is None:
+                return {"error": "Provide title and/or alt_text for action='set_alt_text'"}
+            if s_title is not None:
+                obj.Title = s_title
+            if s_alt is not None:
+                obj.AlternativeText = s_alt
+            return {
+                "success": True, "document": doc_obj.Name, "action": "set_alt_text",
+                "image_index": s_idx, "kind": kind,
                 "title": _safe_str(getattr(obj, "Title", None)),
                 "alt_text": _safe_str(getattr(obj, "AlternativeText", None)),
-            }, ensure_ascii=False)
+            }
 
-        with undo_record(app, f"MCP: Delete Image {image_index}", doc):
-            obj.Delete()
-        return json.dumps({
-            "success": True,
-            "document": doc.Name,
-            "action": "delete",
-            "deleted_index": image_index,
-            "kind": kind,
-        }, ensure_ascii=False)
+        if s_act in ("rotate", "flip"):
+            s_angle = p.get("angle_deg")
+            s_rmode = str(p.get("rotation_mode") or "relative").lower()
+            s_flip = p.get("flip")
+            s_keep_inl = bool(p.get("keep_inline", True))
+
+            if s_rmode not in ("relative", "absolute"):
+                return {"error": f"Invalid rotation_mode '{s_rmode}'. Use: relative, absolute"}
+            if s_act == "rotate" and s_angle is None:
+                return {"error": "angle_deg is required for action='rotate'"}
+            if s_act == "flip" and (not s_flip or s_flip.lower() not in ("horizontal", "vertical")):
+                return {"error": "flip ('horizontal' or 'vertical') is required for action='flip'"}
+            if s_flip is not None and s_flip.lower() not in ("horizontal", "vertical"):
+                return {"error": f"Invalid flip '{s_flip}'. Use: horizontal, vertical"}
+
+            norm_angle = (float(s_angle) % 360.0) if s_angle is not None else None
+            flip_low = s_flip.lower() if s_flip is not None else None
+            converted = False
+
+            if kind == "inline" and not s_keep_inl:
+                obj = obj.ConvertToShape()
+                kind = "floating"
+                converted = True
+
+            if kind == "floating":
+                if norm_angle is not None:
+                    cur_rot = _safe_float(getattr(obj, "Rotation", 0.0))
+                    new_rot = ((cur_rot + norm_angle) % 360.0) if s_rmode == "relative" else norm_angle
+                    obj.Rotation = new_rot
+                if flip_low is not None:
+                    obj.Flip(0 if flip_low == "horizontal" else 1)
+                new_idx = _find_index(doc_obj, obj, s_idx, kind=kind)
+                return {
+                    "success": True, "document": doc_obj.Name, "action": s_act,
+                    "image_index": s_idx, "new_image_index": new_idx,
+                    "converted": converted, "is_inline": False, "kind": "floating",
+                    "rotation_deg": round(_safe_float(getattr(obj, "Rotation", 0.0)), 2),
+                    "rotation_mode": s_rmode, "flip": flip_low,
+                }
+
+            # Inline with keep_inline=True -> transform exact r:embed image bytes via Pillow
+            entry = _extract_image_entry(doc_obj, images, obj, kind, s_idx)
+            if not entry or not entry.get("bytes"):
+                return {"error": "Could not extract target image bytes via r:embed for inline transform."}
+
+            import io
+            import tempfile
+            from PIL import Image
+
+            old_w_pt = _safe_float(getattr(obj, "Width", 0.0))
+            old_h_pt = _safe_float(getattr(obj, "Height", 0.0))
+            tmp_path = None
+            try:
+                with Image.open(io.BytesIO(entry["bytes"])) as im:
+                    orig_fmt = (im.format or "PNG").upper()
+                    out_im = im.copy()
+                    if norm_angle is not None:
+                        deg = norm_angle % 360.0
+                        if abs(deg - 90.0) < 0.01:
+                            out_im = out_im.transpose(Image.Transpose.ROTATE_270)
+                        elif abs(deg - 180.0) < 0.01:
+                            out_im = out_im.transpose(Image.Transpose.ROTATE_180)
+                        elif abs(deg - 270.0) < 0.01:
+                            out_im = out_im.transpose(Image.Transpose.ROTATE_90)
+                        elif abs(deg) >= 0.01:
+                            out_im = out_im.rotate(-deg, expand=True)
+                    if flip_low == "horizontal":
+                        out_im = out_im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                    elif flip_low == "vertical":
+                        out_im = out_im.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+
+                    ext = fmt_to_ext.get(orig_fmt, ".png")
+                    save_fmt = orig_fmt if orig_fmt in ("PNG", "JPEG", "GIF", "BMP", "TIFF", "WEBP") else "PNG"
+                    if save_fmt == "JPEG" and out_im.mode not in ("RGB", "L"):
+                        out_im = out_im.convert("RGB")
+                    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
+                        tmp_path = tf.name
+                    out_im.save(tmp_path, format=save_fmt)
+                    new_px = list(out_im.size)
+
+                tgt_w_pt, tgt_h_pt = old_w_pt, old_h_pt
+                if norm_angle is not None and (abs((norm_angle % 180.0) - 90.0) < 0.01):
+                    tgt_w_pt, tgt_h_pt = old_h_pt, old_w_pt
+                cw_pt = _get_content_width_pt(doc_obj, obj, kind)
+                if cw_pt is not None and tgt_w_pt > cw_pt and tgt_w_pt > 0:
+                    scale = cw_pt / tgt_w_pt
+                    tgt_w_pt = cw_pt
+                    tgt_h_pt = tgt_h_pt * scale
+
+                new_obj = _replace_image_object(
+                    doc_obj, kind, obj, tmp_path,
+                    target_w_pt=tgt_w_pt if tgt_w_pt > 0 else None,
+                    target_h_pt=tgt_h_pt if tgt_h_pt > 0 else None,
+                    lock_ar=True,
+                )
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+            new_idx = _find_index(doc_obj, new_obj, s_idx, kind=kind)
+            return {
+                "success": True, "document": doc_obj.Name, "action": s_act,
+                "image_index": s_idx, "new_image_index": new_idx,
+                "converted": False, "is_inline": True, "kind": "inline",
+                "rotation_deg": norm_angle, "flip": flip_low, "pixel_size": new_px,
+            }
+
+        if s_act == "adjust":
+            s_br, s_ct = p.get("brightness"), p.get("contrast")
+            s_cm, s_tc = p.get("color_mode"), p.get("transparent_color")
+            if s_br is not None and (not isinstance(s_br, (int, float)) or isinstance(s_br, bool) or not (0.0 <= float(s_br) <= 1.0)):
+                return {"error": "brightness must be between 0.0 and 1.0"}
+            if s_ct is not None and (not isinstance(s_ct, (int, float)) or isinstance(s_ct, bool) or not (0.0 <= float(s_ct) <= 1.0)):
+                return {"error": "contrast must be between 0.0 and 1.0"}
+            if s_cm is not None and s_cm.lower() not in color_mode_to_wd:
+                return {"error": f"Invalid color_mode '{s_cm}'. Use: {', '.join(color_mode_to_wd)}"}
+            if all(v is None for v in (s_br, s_ct, s_cm, s_tc)):
+                return {"error": "Provide at least one of brightness, contrast, color_mode, or transparent_color."}
+
+            pf = obj.PictureFormat
+            # Set ColorType BEFORE Brightness/Contrast because Word COM resets both to 0.5 when ColorType changes.
+            if s_cm is not None:
+                pf.ColorType = color_mode_to_wd[s_cm.lower()]
+            if s_br is not None:
+                pf.Brightness = float(s_br)
+            if s_ct is not None:
+                pf.Contrast = float(s_ct)
+            if s_tc is not None:
+                if s_tc.strip().lower() == "none":
+                    pf.TransparentBackground = 0
+                else:
+                    try:
+                        bgr = _parse_hex_color(s_tc)
+                    except ValueError as ve:
+                        return {"error": str(ve)}
+                    pf.TransparentBackground = -1
+                    pf.TransparencyColor = bgr
+
+            rb_ct = getattr(pf, "ColorType", None)
+            rb_tb = getattr(pf, "TransparentBackground", 0)
+            return {
+                "success": True, "document": doc_obj.Name, "action": "adjust",
+                "image_index": s_idx, "kind": kind,
+                "brightness": round(_safe_float(getattr(pf, "Brightness", 0.5), 0.5), 3),
+                "contrast": round(_safe_float(getattr(pf, "Contrast", 0.5), 0.5), 3),
+                "color_mode": wd_to_color_mode.get(rb_ct, str(rb_ct)),
+                "transparent_background": bool(rb_tb in (-1, True)),
+            }
+
+        if s_act == "style":
+            s_bc, s_bw, s_bd = p.get("border_color"), p.get("border_width_pt"), p.get("border_dash")
+            s_sh, s_sh_b, s_sh_t = p.get("shadow"), p.get("shadow_blur_pt"), p.get("shadow_transparency")
+            s_gr, s_gc, s_se = p.get("glow_radius_pt"), p.get("glow_color"), p.get("soft_edge_pt")
+            if s_bd is not None and s_bd.lower() not in dash_to_wd:
+                return {"error": f"Invalid border_dash '{s_bd}'. Use: {', '.join(dash_to_wd)}"}
+
+            warnings_local: List[str] = []
+            applied: List[str] = []
+
+            if any(v is not None for v in (s_bc, s_bw, s_bd)):
+                try:
+                    ln = obj.Line
+                    if s_bc is not None and s_bc.strip().lower() == "none":
+                        ln.Visible = 0
+                    else:
+                        ln.Visible = -1
+                        if s_bc is not None:
+                            ln.ForeColor.RGB = _parse_hex_color(s_bc)
+                        ln.Weight = float(s_bw) if s_bw is not None else 0.75
+                        if s_bd is not None:
+                            ln.DashStyle = dash_to_wd[s_bd.lower()]
+                    applied.append("line")
+                except Exception as ex:
+                    warnings_local.append(f"Border/Line effect not supported on this object: {ex}")
+
+            if any(v is not None for v in (s_sh, s_sh_b, s_sh_t)):
+                try:
+                    sh = obj.Shadow
+                    if s_sh is False:
+                        sh.Visible = 0
+                    else:
+                        sh.Visible = -1
+                        sh.Blur = float(s_sh_b) if s_sh_b is not None else 4.0
+                        sh.Transparency = float(s_sh_t) if s_sh_t is not None else 0.6
+                        sh.OffsetX = 2.0
+                        sh.OffsetY = 2.0
+                    applied.append("shadow")
+                except Exception as ex:
+                    warnings_local.append(f"Shadow effect not supported on this object: {ex}")
+
+            if s_gr is not None or s_gc is not None:
+                try:
+                    gl = obj.Glow
+                    if s_gr is not None and float(s_gr) <= 0:
+                        gl.Radius = 0.0
+                    else:
+                        if s_gr is not None:
+                            gl.Radius = float(s_gr)
+                        if s_gc is not None:
+                            gl.Color.RGB = _parse_hex_color(s_gc)
+                    applied.append("glow")
+                except Exception as ex:
+                    warnings_local.append(f"Glow effect not supported on this object: {ex}")
+
+            if s_se is not None:
+                try:
+                    obj.SoftEdge.Radius = max(0.0, float(s_se))
+                    applied.append("soft_edge")
+                except Exception as ex:
+                    warnings_local.append(f"SoftEdge effect not supported on this object: {ex}")
+
+            res_style = {
+                "success": True, "document": doc_obj.Name, "action": "style",
+                "image_index": s_idx, "kind": kind, "applied": applied,
+            }
+            if warnings_local:
+                res_style["warnings"] = warnings_local
+            return res_style
+
+        if s_act == "extract":
+            s_out = p.get("output_path")
+            s_apply_crop = bool(p.get("apply_crop", False))
+            if not s_out or not isinstance(s_out, str):
+                return {"error": "output_path is required for action='extract'"}
+            entry = _extract_image_entry(doc_obj, images, obj, kind, s_idx)
+            if not entry or not entry.get("bytes"):
+                return {"error": "Could not extract image bytes from WordOpenXML."}
+
+            import io
+            from PIL import Image
+
+            raw_bytes = entry["bytes"]
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                im_fmt = (im.format or "").upper()
+                ext = fmt_to_ext.get(im_fmt) or ctype_to_ext.get(entry.get("content_type", ""), ".png")
+                out_im = im.copy()
+                if s_apply_crop:
+                    crops = _get_crops_pt(obj)
+                    if any(v > 0.0 for v in crops.values()):
+                        ow, oh = _get_original_size_pt(obj, kind)
+                        box = _compute_crop_bbox_px(out_im.width, out_im.height, crops, ow, oh)
+                        if box is not None:
+                            out_im = out_im.crop(box)
+                            buf = io.BytesIO()
+                            save_fmt = im_fmt if im_fmt in fmt_to_ext else "PNG"
+                            out_im.save(buf, format=save_fmt)
+                            raw_bytes = buf.getvalue()
+                px_size = list(out_im.size)
+
+            final_path = s_out
+            if os.path.isdir(final_path):
+                final_path = os.path.join(final_path, f"image_{s_idx}{ext}")
+            elif os.path.splitext(final_path)[1] == "":
+                final_path = final_path + ext
+            parent = os.path.dirname(os.path.abspath(final_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(final_path, "wb") as f:
+                f.write(raw_bytes)
+
+            return {
+                "success": True, "document": doc_obj.Name, "action": "extract",
+                "image_index": s_idx, "kind": kind,
+                "output_path": os.path.abspath(final_path),
+                "format": im_fmt or ext.lstrip(".").upper(),
+                "pixel_size": px_size, "bytes_written": len(raw_bytes),
+                "applied_crop": bool(s_apply_crop),
+            }
+
+        if s_act == "compress":
+            s_dpi = int(p.get("max_dpi", 150))
+            s_q = int(p.get("jpeg_quality", 85))
+            s_force_jpg = bool(p.get("force_jpeg", False))
+            s_bake = bool(p.get("bake_crop", True))
+            s_skip = bool(p.get("skip_if_smaller", True))
+            if not (36 <= s_dpi <= 600):
+                return {"error": "max_dpi must be between 36 and 600"}
+            if not (1 <= s_q <= 95):
+                return {"error": "jpeg_quality must be between 1 and 95"}
+
+            entry = _extract_image_entry(doc_obj, images, obj, kind, s_idx)
+            if not entry or not entry.get("bytes"):
+                return {"error": "Could not extract image bytes from WordOpenXML for compress."}
+
+            import io
+            import tempfile
+            from PIL import Image
+
+            old_bytes = entry["bytes"]
+            old_size = len(old_bytes)
+            w_pt = _safe_float(getattr(obj, "Width", 0.0))
+            h_pt = _safe_float(getattr(obj, "Height", 0.0))
+            orig_w_pt, orig_h_pt = _get_original_size_pt(obj, kind)
+            crops = _get_crops_pt(obj)
+            has_crop = any(v > 0.0 for v in crops.values())
+
+            with Image.open(io.BytesIO(old_bytes)) as im:
+                old_px = list(im.size)
+                work = im.copy()
+                if s_bake and has_crop:
+                    box = _compute_crop_bbox_px(work.width, work.height, crops, orig_w_pt, orig_h_pt)
+                    if box is not None:
+                        work = work.crop(box)
+
+                if w_pt > 0 and h_pt > 0:
+                    tgt_w_px = max(1, round((w_pt / 72.0) * s_dpi))
+                    tgt_h_px = max(1, round((h_pt / 72.0) * s_dpi))
+                    if work.width > tgt_w_px or work.height > tgt_h_px:
+                        work.thumbnail((tgt_w_px, tgt_h_px), Image.Resampling.LANCZOS)
+
+                new_px = list(work.size)
+                has_alpha = work.mode in ("RGBA", "LA") or (work.mode == "P" and "transparency" in work.info)
+                use_png = has_alpha and not s_force_jpg
+                buf = io.BytesIO()
+                if use_png:
+                    work.save(buf, format="PNG", optimize=True, dpi=(s_dpi, s_dpi))
+                    ext = ".png"
+                else:
+                    if has_alpha:
+                        rgba = work.convert("RGBA")
+                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.split()[3])
+                        work = bg
+                    elif work.mode != "RGB":
+                        work = work.convert("RGB")
+                    work.save(buf, format="JPEG", quality=s_q, optimize=True, dpi=(s_dpi, s_dpi))
+                    ext = ".jpg"
+                new_bytes = buf.getvalue()
+
+            new_size = len(new_bytes)
+            saved_pct = round(((old_size - new_size) / old_size) * 100.0, 2) if old_size > 0 else 0.0
+            did_bake = bool(s_bake and has_crop)
+
+            if s_skip and new_size >= old_size and new_px == old_px and not did_bake:
+                return {
+                    "success": True, "document": doc_obj.Name, "action": "compress",
+                    "image_index": s_idx, "kind": kind,
+                    "old_bytes": old_size, "new_bytes": new_size, "saved_pct": 0.0,
+                    "old_px": old_px, "new_px": new_px,
+                    "skipped": True,
+                    "skip_reason": "Compressed output is not smaller and pixel dimensions are unchanged.",
+                }
+
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
+                    tf.write(new_bytes)
+                    tmp_path = tf.name
+                _replace_image_object(
+                    doc_obj, kind, obj, tmp_path,
+                    target_w_pt=w_pt if w_pt > 0 else None,
+                    target_h_pt=h_pt if h_pt > 0 else None,
+                    lock_ar=False,
+                    reset_crop=did_bake,
+                )
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+            return {
+                "success": True, "document": doc_obj.Name, "action": "compress",
+                "image_index": s_idx, "kind": kind,
+                "old_bytes": old_size, "new_bytes": new_size, "saved_pct": saved_pct,
+                "old_px": old_px, "new_px": new_px,
+                "skipped": False, "skip_reason": None,
+                "baked_crop": did_bake,
+            }
+
+        # delete
+        obj.Delete()
+        return {"success": True, "document": doc_obj.Name, "action": "delete", "deleted_index": s_idx, "kind": kind}
+
+    base_params: Dict[str, Any] = {
+        "action": action, "image_index": image_index, "width_cm": width_cm, "height_cm": height_cm,
+        "lock_aspect_ratio": lock_aspect_ratio,
+        "crop_left_cm": crop_left_cm, "crop_right_cm": crop_right_cm,
+        "crop_top_cm": crop_top_cm, "crop_bottom_cm": crop_bottom_cm,
+        "crop_percent": crop_percent, "trim_whitespace": trim_whitespace,
+        "whitespace_tolerance": whitespace_tolerance,
+        "wrap_type": wrap_type, "alignment": alignment,
+        "left_cm": left_cm, "top_cm": top_cm, "relative_to": relative_to, "z_order": z_order,
+        "image_path": image_path, "keep_size": keep_size, "reset_size": reset_size,
+        "title": title, "alt_text": alt_text,
+        "angle_deg": angle_deg, "rotation_mode": rotation_mode, "flip": flip, "keep_inline": keep_inline,
+        "brightness": brightness, "contrast": contrast, "color_mode": color_mode,
+        "transparent_color": transparent_color,
+        "border_color": border_color, "border_width_pt": border_width_pt, "border_dash": border_dash,
+        "shadow": shadow, "shadow_blur_pt": shadow_blur_pt, "shadow_transparency": shadow_transparency,
+        "glow_radius_pt": glow_radius_pt, "glow_color": glow_color, "soft_edge_pt": soft_edge_pt,
+        "output_path": output_path, "apply_crop": apply_crop,
+        "max_dpi": max_dpi, "jpeg_quality": jpeg_quality, "force_jpeg": force_jpeg,
+        "bake_crop": bake_crop, "skip_if_smaller": skip_if_smaller,
+    }
+
+    try:
+        from word_document_server.core.word_com import get_word_app, find_document, undo_record
+
+        app = get_word_app()
+        doc = find_document(app, filename)
+
+        if operations is not None or apply_to_all:
+            if operations is not None:
+                if not isinstance(operations, list) or not operations:
+                    return json.dumps({"error": "operations must be a non-empty list of dicts"})
+                op_list = [dict(op) for op in operations]
+            else:
+                cur_imgs = _collect_images(doc)
+                act_low = (action or "").lower()
+                reverse_order = (
+                    act_low in ("delete", "set_layout")
+                    or (act_low in ("rotate", "flip") and not keep_inline)
+                )
+                indices = range(len(cur_imgs), 0, -1) if reverse_order else range(1, len(cur_imgs) + 1)
+                op_list = [dict(base_params, image_index=i) for i in indices]
+
+            results = []
+            warnings_all: List[str] = []
+            prev_screen = getattr(app, "ScreenUpdating", None)
+            with undo_record(app, "MCP: Batch Manage Images", doc):
+                if suppress_screen_update:
+                    try:
+                        app.ScreenUpdating = False
+                    except Exception:
+                        pass
+                try:
+                    for oi, op in enumerate(op_list):
+                        if not isinstance(op, dict):
+                            res_op = {"error": "operation must be a dict", "operation_index": oi}
+                        else:
+                            merged_op = dict(base_params)
+                            merged_op.update(op)
+                            try:
+                                res_op = _run_single(doc, merged_op)
+                            except Exception as ex:
+                                res_op = {"error": describe_error(ex)}
+                            res_op["operation_index"] = oi
+                            if res_op.get("warnings"):
+                                warnings_all.extend(res_op["warnings"])
+                        results.append(res_op)
+                finally:
+                    if suppress_screen_update:
+                        try:
+                            app.ScreenUpdating = prev_screen if isinstance(prev_screen, bool) else True
+                        except Exception:
+                            pass
+
+            payload: Dict[str, Any] = {
+                "success": all(r.get("success") for r in results),
+                "document": doc.Name,
+                "operations_executed": len(results),
+                "results": results,
+            }
+            if warnings_all:
+                payload["warnings"] = warnings_all
+            return json.dumps(payload, ensure_ascii=False)
+
+        act_low = (action or "list").lower()
+        if act_low in ("list", "extract"):
+            return json.dumps(_run_single(doc, base_params), ensure_ascii=False)
+
+        with undo_record(app, f"MCP: Manage Image ({act_low}) {image_index}", doc):
+            res_single = _run_single(doc, base_params)
+        return json.dumps(res_single, ensure_ascii=False)
 
     except Exception as e:
         return json.dumps({"error": describe_error(e)})
